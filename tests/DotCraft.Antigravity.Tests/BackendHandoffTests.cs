@@ -1,5 +1,4 @@
 using System.Text.Json;
-using DotHarness.Acp.V1;
 using Microsoft.Extensions.AI;
 using Xunit;
 
@@ -80,13 +79,8 @@ public sealed class BackendHandoffTests
         var path = Path.Combine(work, "conversation-handoff.txt");
         var paths = new HashSet<string>(OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal) { path };
         var tools = new AntigravityTools([]);
-        ToolCall ReadStep(string name, object rawInput) => new()
-        {
-            ToolCallId = "read-1",
-            Name = name,
-            Title = "File " + Path.GetFileName(path),
-            RawInput = JsonSerializer.SerializeToElement(rawInput)
-        };
+        AntigravityAcpToolPolicy.ToolDetails ReadStep(string name, object input) =>
+            new(name, default, JsonSerializer.SerializeToElement(input), default);
 
         Assert.True(AntigravityAcpToolPolicy.Allows(ReadStep("read_file", new { Path = path }), tools, paths, work));
         Assert.True(AntigravityAcpToolPolicy.Allows(ReadStep("read_file", new { Path = "conversation-handoff.txt" }), tools, paths, work));

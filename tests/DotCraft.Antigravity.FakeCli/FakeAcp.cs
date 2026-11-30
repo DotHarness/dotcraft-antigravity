@@ -6,10 +6,10 @@ using System.Text.RegularExpressions;
 using ModelContextProtocol.Client;
 using ModelContextProtocol.Protocol;
 
-internal sealed class FakeAcp(string[] args, string root, string cwd)
+internal sealed partial class FakeAcp(string[] args, string root, string cwd)
 {
     private readonly object _output = new();
-    private readonly ConcurrentDictionary<string, TaskCompletionSource<bool>> _permissions = new();
+    private readonly ConcurrentDictionary<string, TaskCompletionSource<string?>> _permissions = new();
     private readonly int _pid = Environment.ProcessId;
     private readonly string _home = Environment.GetEnvironmentVariable("HOME") ?? "";
     private string? _resume;
@@ -25,10 +25,6 @@ internal sealed class FakeAcp(string[] args, string root, string cwd)
     private Task? _running;
     private McpClient? _mcp;
     private IList<McpClientTool> _tools = [];
-
-    private string? _blockedRepeatTool;
-    private bool _recoverNext;
-    private bool _recoverAgainAfterTool;
 
     private string GeminiDir => Path.Combine(_home, ".gemini", "antigravity-cli");
 
@@ -91,7 +87,7 @@ internal sealed class FakeAcp(string[] args, string root, string cwd)
                         break;
                     case null when id is not null:
                         if (_permissions.TryRemove(id.ToString(), out var decision))
-                            decision.TrySetResult(request["result"]?["outcome"]?["optionId"]?.ToString() == "once");
+                            decision.TrySetResult(request["result"]?["outcome"]?["optionId"]?.ToString());
                         break;
                     case not null:
                         Error(id, -32601, "Method not supported.");
@@ -255,88 +251,17 @@ internal sealed class FakeAcp(string[] args, string root, string cwd)
                 Fail(prompt, "403 VALIDATION_REQUIRED https://accounts.google.com/verify?session=xyz");
                 return;
             }
-            if (text.Contains("native-tool", StringComparison.Ordinal)
-                || text.Contains("foreign-mcp", StringComparison.Ordinal)
-                || (_blockedRepeatTool is not null && text.Contains("disabled by the DotCraft relay", StringComparison.Ordinal)))
+            var permissionFeedback = text.Contains("disabled by the DotCraft relay", StringComparison.Ordinal);
+            if (permissionFeedback && _permissionScenario is { } scenario)
             {
-                if (_recoverNext && text.Contains("disabled by the DotCraft relay", StringComparison.Ordinal))
-                {
-                    _recoverNext = false;
-                    _blockedRepeatTool = null;
-                    var result = await ToolAsync(0, text, prompt.Stop.Token);
-                    var content = result.Content.OfType<TextContentBlock>().First().Text;
-                    if (_recoverAgainAfterTool)
-                    {
-                        _recoverAgainAfterTool = false;
-                        _recoverNext = true;
-                        _blockedRepeatTool = "run_command";
-                        var nextId = $"undeclared-after-{prompt.Number}";
-                        var nextInput = new { CommandLine = $"after:{content}" };
-                        Update(new { sessionUpdate = "tool_call", toolCallId = nextId, title = "Run run_command", name = "run_command", args = nextInput, status = "in_progress", kind = "execute", rawInput = nextInput });
-                        Update(new { sessionUpdate = "tool_call_update", toolCallId = nextId, name = "run_command", status = "failed" });
-                        Finish(prompt, "end_turn", Usage(35, 5, 20));
-                        return;
-                    }
-
-                    Text($"recovered:{content}");
-                    Finish(prompt, "end_turn", Usage(30, 10, 20));
-                    return;
-                }
-
-                bool completedBypass = text.Contains("native-tool-completed", StringComparison.Ordinal);
-                bool recover = text.Contains("native-tool-recover", StringComparison.Ordinal);
-                bool recoverParallel = text.Contains("native-tool-recover-parallel", StringComparison.Ordinal);
-                _recoverAgainAfterTool = text.Contains("native-tool-recover-after-progress", StringComparison.Ordinal);
-                bool foreign = text.Contains("foreign-mcp", StringComparison.Ordinal);
-                var toolCallId = $"undeclared-{prompt.Number}";
-                var wrapped = text.Contains("foreign-mcp-wrapped", StringComparison.Ordinal);
-                var name = _blockedRepeatTool ?? (recover ? "read_file" : wrapped ? "call_mcp_tool" : foreign ? "mcp_other_secret" : "run_command");
-                var title = $"Run {name}";
-                object rawInput = name == "read_file"
-                    ? new { Path = Path.Combine(root, "unauthorized.txt") }
-                    : foreign
-                        ? new { ServerName = "other", ToolName = "secret" }
-                        : new { CommandLine = "fixture-command" };
-                var kind = name == "read_file" ? "read" : foreign ? "other" : "execute";
-                if (completedBypass)
-                {
-                    Update(new { sessionUpdate = "tool_call", toolCallId, title, name, args = rawInput, status = "completed", kind, rawInput });
-                    await Task.Delay(Timeout.InfiniteTimeSpan, prompt.Stop.Token);
-                    return;
-                }
-
-                _blockedRepeatTool = name;
-                _recoverNext = recover;
-                if (recoverParallel)
-                {
-                    var cmdId = $"undeclared-cmd-{prompt.Number}";
-                    var cmdInput = new { CommandLine = "fixture-command" };
-                    Update(new { sessionUpdate = "tool_call", toolCallId = cmdId, title = "Run run_command", name = "run_command", args = cmdInput, status = "in_progress", kind = "execute", rawInput = cmdInput });
-                    Update(new { sessionUpdate = "tool_call_update", toolCallId = cmdId, name = "run_command", status = "failed" });
-                }
-                Update(new { sessionUpdate = "tool_call", toolCallId, title, name, args = rawInput, status = "in_progress", kind, rawInput });
-                Update(new { sessionUpdate = "tool_call_update", toolCallId, name, status = "pending" });
-                var permissionId = $"permission-denied-{prompt.Number}";
-                var permission = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
-                _permissions[permissionId] = permission;
-                Emit(new { jsonrpc = "2.0", id = permissionId, method = "session/request_permission",
-                    @params = new
-                    {
-                        sessionId = _conversation,
-                        toolCall = new { toolCallId, title, name, status = "pending", kind, rawInput },
-                        options = new[]
-                        {
-                            new { optionId = "once", name = "Allow once", kind = "allow_once" },
-                            new { optionId = "deny", name = "Reject once", kind = "reject_once" }
-                        }
-                    } });
-                try
-                {
-                    await permission.Task.WaitAsync(prompt.Stop.Token);
-                }
-                finally { _permissions.TryRemove(permissionId, out _); }
-                Update(new { sessionUpdate = "tool_call_update", toolCallId, name, status = "failed" });
-                Finish(prompt, "end_turn", Usage(40, 5, 0));
+                await RunDeniedToolAsync(prompt, scenario, text, root);
+                return;
+            }
+            if (text.Contains("native-tool", StringComparison.Ordinal) || text.Contains("foreign-mcp", StringComparison.Ordinal))
+            {
+                _permissionScenario = text;
+                _permissionFeedbacks = 0;
+                await RunDeniedToolAsync(prompt, text, null, root);
                 return;
             }
             if (text == "hang")
@@ -350,7 +275,7 @@ internal sealed class FakeAcp(string[] args, string root, string cwd)
             {
                 Update(new { sessionUpdate = "user_message_chunk", content = new { type = "text", text } });
                 var replyId = "echo-barrier";
-                var reply = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+                var reply = new TaskCompletionSource<string?>(TaskCreationOptions.RunContinuationsAsynchronously);
                 _permissions[replyId] = reply;
                 // The host processes the echo before replying to this request.
                 Emit(new { jsonrpc = "2.0", id = replyId, method = "fixture/barrier" });
@@ -381,9 +306,7 @@ internal sealed class FakeAcp(string[] args, string root, string cwd)
                 if (size < 0 && Regex.Match(text, @"\[Image\]\(([^)]+)\)") is { Success: true } match)
                 {
                     var path = match.Groups[1].Value;
-                    Update(new { sessionUpdate = "tool_call", toolCallId = "media-read",
-                        title = $"File {Path.GetFileName(path)}", name = "read_file", kind = "read", status = "completed",
-                        args = new { Path = path }, rawInput = new { Path = path } });
+                    await ReportMediaReadAsync(prompt, text, path, root);
                     if (File.Exists(path)) size = (int)new FileInfo(path).Length;
                 }
                 message = $"saw-image:{size}";
@@ -446,7 +369,7 @@ internal sealed class FakeAcp(string[] args, string root, string cwd)
         Update(new { sessionUpdate = "tool_call", toolCallId, title, kind = "other", status = "pending",
             name = fullName, args = rawInput, rawInput });
         var permissionId = $"permission-{call}";
-        var permission = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var permission = new TaskCompletionSource<string?>(TaskCreationOptions.RunContinuationsAsynchronously);
         _permissions[permissionId] = permission;
         Emit(new { jsonrpc = "2.0", id = permissionId, method = "session/request_permission",
             @params = new
@@ -456,7 +379,7 @@ internal sealed class FakeAcp(string[] args, string root, string cwd)
             } });
         try
         {
-            if (!await permission.Task.WaitAsync(ct))
+            if (await permission.Task.WaitAsync(ct) != "once")
                 throw new InvalidOperationException("The fixture's DotCraft tool permission was denied.");
         }
         finally { _permissions.TryRemove(permissionId, out _); }

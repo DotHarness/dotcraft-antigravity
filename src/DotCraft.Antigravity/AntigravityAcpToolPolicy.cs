@@ -1,49 +1,38 @@
 using System.Text.Json;
+using DotHarness.Acp.Protocol;
 using DotHarness.Acp.V1;
 
 namespace DotCraft.Antigravity;
 
-internal sealed class NativeToolBlockedException(string message) : InvalidOperationException(message);
+internal sealed class UnauthorizedToolCompletedException(string message) : InvalidOperationException(message);
 
 internal static class AntigravityAcpToolPolicy
 {
     public static bool Allows(
-        ToolCall tool,
-        AntigravityTools tools,
-        IReadOnlySet<string> allowedPaths,
-        string? workDirectory) =>
-        Allows(tool.Name.GetValueOrDefault(), tool.Title, tool.RawInput.GetValueOrDefault(), tool.ExtensionData, tools, allowedPaths, workDirectory);
-
-    public static bool Allows(
-        ToolCallUpdate tool,
-        AntigravityTools tools,
-        IReadOnlySet<string> allowedPaths,
-        string? workDirectory) =>
-        Allows(tool.Name.GetValueOrDefault(), tool.Title.GetValueOrDefault(), tool.RawInput.GetValueOrDefault(), tool.ExtensionData, tools, allowedPaths, workDirectory);
-
-    private static bool Allows(
-        string? name,
-        string? title,
-        JsonElement rawInput,
-        Dictionary<string, JsonElement>? extensionData,
+        ToolDetails tool,
         AntigravityTools tools,
         IReadOnlySet<string> allowedPaths,
         string? workDirectory)
     {
         const string prefix = "mcp_dotcraft_";
-        if (name is null && title?.StartsWith("Run ", StringComparison.Ordinal) == true)
-            name = title[4..];
+        var name = tool.EffectiveName;
         if (name?.StartsWith(prefix, StringComparison.Ordinal) == true)
             return tools.Contains(name[prefix.Length..]);
 
-        JsonElement input;
-        if (rawInput.ValueKind == JsonValueKind.Object)
-            input = rawInput;
-        else if (extensionData is not null && extensionData.TryGetValue("args", out var args) && args.ValueKind == JsonValueKind.Object)
-            input = args;
-        else
-            return false;
+        bool hasRawInput = tool.RawInput.ValueKind == JsonValueKind.Object;
+        bool hasArgs = tool.Args.ValueKind == JsonValueKind.Object;
+        return (hasRawInput || hasArgs)
+            && (!hasRawInput || AllowsTarget(name, tool.RawInput, tools, allowedPaths, workDirectory))
+            && (!hasArgs || AllowsTarget(name, tool.Args, tools, allowedPaths, workDirectory));
+    }
 
+    private static bool AllowsTarget(
+        string? name,
+        JsonElement input,
+        AntigravityTools tools,
+        IReadOnlySet<string> allowedPaths,
+        string? workDirectory)
+    {
         if (name == "call_mcp_tool")
         {
             var server = StringProperty(input, "ServerName", "serverName", "server_name");
@@ -73,6 +62,32 @@ internal static class AntigravityAcpToolPolicy
         {
             return false;
         }
+    }
+
+    internal readonly record struct ToolDetails(
+        Optional<string?> Name, Optional<string?> Title, JsonElement RawInput, JsonElement Args)
+    {
+        public string? EffectiveName => Name.GetValueOrDefault()
+            ?? (Title.GetValueOrDefault() is { } title && title.StartsWith("Run ", StringComparison.Ordinal) ? title[4..] : null);
+
+        public static ToolDetails From(ToolCall tool) =>
+            new(tool.Name, tool.Title, tool.RawInput.GetValueOrDefault(), ReadArgs(tool.ExtensionData));
+
+        public static ToolDetails From(ToolCallUpdate tool) =>
+            new(tool.Name, tool.Title, tool.RawInput.GetValueOrDefault(), ReadArgs(tool.ExtensionData));
+
+        public ToolDetails Merge(ToolDetails update)
+        {
+            bool replacesInput = update.RawInput.ValueKind != JsonValueKind.Undefined || update.Args.ValueKind != JsonValueKind.Undefined;
+            return new(
+                update.Name.HasValue ? update.Name : Name,
+                update.Title.HasValue ? update.Title : Title,
+                replacesInput ? update.RawInput : RawInput,
+                replacesInput ? update.Args : Args);
+        }
+
+        private static JsonElement ReadArgs(Dictionary<string, JsonElement>? extensions) =>
+            extensions is not null && extensions.TryGetValue("args", out var args) ? args : default;
     }
 
     private static string? StringProperty(JsonElement obj, params ReadOnlySpan<string> names)

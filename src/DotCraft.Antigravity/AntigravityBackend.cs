@@ -214,7 +214,7 @@ internal sealed class AntigravityBackend : IModelBackendSource, IModelBackend, I
                         && !yieldedAny
                         && ex is not OperationCanceledException
                         && ex is not ProviderFailureException
-                        && ex is not NativeToolBlockedException)
+                        && ex is not UnauthorizedToolCompletedException)
                     {
                         fallbackToCold = true;
                         break;

@@ -367,23 +367,16 @@ internal sealed class AntigravityRun : IAsyncDisposable, IAcpClientHandler
                 var reason = result.StopReason;
                 if (reason == StopReason.EndTurn && turn.BlockedNativeTools.Count > 0)
                 {
-                    var blocked = turn.BlockedNativeTools.ToArray();
-                    if (!turn.RecoveredNativeTool)
-                    {
-                        turn.RecoveredNativeTool = true;
-                        turn.BlockedNativeTools.Clear();
-                        var summary = blocked.Length == 1
-                            ? $"The built-in tool '{blocked[0]}' is disabled"
-                            : $"The built-in tools {string.Join(", ", blocked.Select(name => $"'{name}'"))} are disabled";
-                        SendPromptLocked(turn, AntigravityAcpSession.TextPrompt(
-                            $"{summary} by the DotCraft relay (this is not a user denial of the task or target). " +
-                            "Continue using only the declared dotcraft MCP tools, or answer directly if no tool is needed."));
-                        StartWatchdogLocked();
-                        return;
-                    }
-
-                    throw new NativeToolBlockedException(
-                        $"Antigravity.NativeToolBlocked: The CLI attempted an unauthorized tool ({string.Join(", ", blocked)}).");
+                    var blocked = turn.BlockedNativeTools;
+                    var summary = blocked.Count == 1
+                        ? $"The built-in tool '{blocked[0]}' is disabled"
+                        : $"The built-in tools {string.Join(", ", blocked.Select(name => $"'{name}'"))} are disabled";
+                    blocked.Clear();
+                    SendPromptLocked(turn, AntigravityAcpSession.TextPrompt(
+                        $"{summary} by the DotCraft relay (this is not a user denial of the task or target). " +
+                        "Continue using only the declared dotcraft MCP tools, or answer directly if no tool is needed."));
+                    StartWatchdogLocked();
+                    return;
                 }
                 var finish = reason == StopReason.EndTurn || reason == StopReason.Refusal
                     ? ChatFinishReason.Stop
@@ -418,24 +411,29 @@ internal sealed class AntigravityRun : IAsyncDisposable, IAcpClientHandler
     ValueTask<RequestPermissionResponse> IAcpClientHandler.SessionRequestPermissionAsync(
         RequestPermissionRequest parameters, CancellationToken ct)
     {
-        bool approved;
+        var selected = parameters.Options.FirstOrDefault(option => option.Kind == PermissionOptionKind.RejectOnce);
         lock (_state)
         {
-            approved = _turn is { Stopping: false }
-                && parameters.SessionId.Value == _session?.Id
-                && AntigravityAcpToolPolicy.Allows(parameters.ToolCall, _request.Tools, _readPaths, _workDir);
-            if (!approved && _turn is { Stopping: false } turn && parameters.SessionId.Value == _session?.Id)
-                turn.RecordBlockedNativeTool(parameters.ToolCall.Name.GetValueOrDefault()
-                    ?? parameters.ToolCall.Title.GetValueOrDefault()
-                    ?? "unknown");
+            if (_turn is { Stopping: false } turn && parameters.SessionId.Value == _session?.Id)
+            {
+                var id = parameters.ToolCall.ToolCallId;
+                var request = AntigravityAcpToolPolicy.ToolDetails.From(parameters.ToolCall);
+                var previous = turn.ToolCalls.GetValueOrDefault(id);
+                if (AllowsTool(request))
+                    selected = parameters.Options.FirstOrDefault(option => option.Kind == PermissionOptionKind.AllowOnce);
+
+                bool rejected = selected?.Kind != PermissionOptionKind.AllowOnce;
+                var details = previous.Details.Merge(request);
+                turn.ToolCalls[id] = (details, rejected);
+                if (rejected)
+                    turn.RecordBlockedNativeTool(details.EffectiveName ?? "unknown");
+            }
         }
 
-        var desired = approved ? PermissionOptionKind.AllowOnce : PermissionOptionKind.RejectOnce;
-        var selected = parameters.Options.FirstOrDefault(option => option.Kind == desired)?.OptionId;
         return ValueTask.FromResult(new RequestPermissionResponse
         {
-            Outcome = selected is { } optionId
-                ? RequestPermissionOutcome.FromSelected(optionId)
+            Outcome = selected is not null
+                ? RequestPermissionOutcome.FromSelected(selected.OptionId)
                 : RequestPermissionOutcome.FromCancelled()
         });
     }
@@ -464,16 +462,14 @@ internal sealed class AntigravityRun : IAsyncDisposable, IAcpClientHandler
                     }
                     return ValueTask.CompletedTask;
 
-                case SessionUpdate.ToolCall toolCall when toolCall.Value.Name.GetValueOrDefault() is { } callName:
-                    HandleNamedToolLocked(turn, callName,
-                        AntigravityAcpToolPolicy.Allows(toolCall.Value, _request.Tools, _readPaths, _workDir),
-                        toolCall.Value.Status.GetValueOrDefault() == ToolCallStatus.Completed);
+                case SessionUpdate.ToolCall { Value: var tool }:
+                    HandleToolUpdateLocked(turn, tool.ToolCallId, AntigravityAcpToolPolicy.ToolDetails.From(tool),
+                        tool.Status.GetValueOrDefault() == ToolCallStatus.Completed);
                     return ValueTask.CompletedTask;
 
-                case SessionUpdate.ToolCallUpdate toolCallUpdate when toolCallUpdate.Value.Name.GetValueOrDefault() is { } updateName:
-                    HandleNamedToolLocked(turn, updateName,
-                        AntigravityAcpToolPolicy.Allows(toolCallUpdate.Value, _request.Tools, _readPaths, _workDir),
-                        toolCallUpdate.Value.Status.GetValueOrDefault() == ToolCallStatus.Completed);
+                case SessionUpdate.ToolCallUpdate { Value: var tool }:
+                    HandleToolUpdateLocked(turn, tool.ToolCallId, AntigravityAcpToolPolicy.ToolDetails.From(tool),
+                        tool.Status.GetValueOrDefault() == ToolCallStatus.Completed);
                     return ValueTask.CompletedTask;
 
                 case SessionUpdate.AgentMessageChunk { Value.Content: ContentBlock.Text { Value.Text: { Length: > 0 } text } }:
@@ -494,19 +490,30 @@ internal sealed class AntigravityRun : IAsyncDisposable, IAcpClientHandler
         return ValueTask.CompletedTask;
     }
 
-    private void HandleNamedToolLocked(PromptTurn turn, string name, bool allowed, bool completed)
+    private bool AllowsTool(AntigravityAcpToolPolicy.ToolDetails details) =>
+        AntigravityAcpToolPolicy.Allows(details, _request.Tools, _readPaths, _workDir);
+
+    private void HandleToolUpdateLocked(PromptTurn turn, ToolCallId id, AntigravityAcpToolPolicy.ToolDetails update, bool completed)
     {
-        if (allowed)
+        var previous = turn.ToolCalls.GetValueOrDefault(id);
+        var details = previous.Details.Merge(update);
+        turn.ToolCalls[id] = (details, previous.PermissionDenied);
+        var name = details.EffectiveName;
+
+        if (!previous.PermissionDenied && AllowsTool(details))
         {
             StopWatchdogLocked();
             return;
         }
 
+        if (!previous.PermissionDenied && name is null && previous.Details.EffectiveName is null)
+            return;
+
         if (completed)
-            FailLocked(new NativeToolBlockedException(
-                $"Antigravity.NativeToolBlocked: The CLI attempted an unauthorized tool ({name})."));
+            FailLocked(new UnauthorizedToolCompletedException(
+                $"Antigravity.UnauthorizedToolCompleted: The CLI reported completion of an unauthorized tool ({name ?? "unknown"})."));
         else
-            turn.RecordBlockedNativeTool(name);
+            turn.RecordBlockedNativeTool(name ?? "unknown");
     }
 
     private void OnNotificationError(Exception error)
@@ -524,7 +531,6 @@ internal sealed class AntigravityRun : IAsyncDisposable, IAcpClientHandler
             turn.Accepted = true;
             turn.SawTools = true;
             turn.BlockedNativeTools.Clear();
-            turn.RecoveredNativeTool = false;
             StopWatchdogLocked();
             _stagedCalls.Add(call);
             _toolTimer?.Dispose();
@@ -616,7 +622,7 @@ internal sealed class AntigravityRun : IAsyncDisposable, IAcpClientHandler
         _output.Writer.TryComplete(error);
     }
 
-    private Exception Classify(Exception error) => error is NativeToolBlockedException or OperationCanceledException or ProviderFailureException
+    private Exception Classify(Exception error) => error is UnauthorizedToolCompletedException or OperationCanceledException or ProviderFailureException
         ? error : _limits.ClassifyAndRecordError(error.Message, _process?.StderrTail);
 
     private static Channel<ChatResponseUpdate> NewChannel() => Channel.CreateUnbounded<ChatResponseUpdate>(
@@ -657,7 +663,7 @@ internal sealed class AntigravityRun : IAsyncDisposable, IAcpClientHandler
         public AntigravityAcpUsage Usage { get; } = usage;
         public Task<PromptResponse>? Reply { get; set; }
         public List<string> BlockedNativeTools { get; } = [];
-        public bool RecoveredNativeTool { get; set; }
+        public Dictionary<ToolCallId, (AntigravityAcpToolPolicy.ToolDetails Details, bool PermissionDenied)> ToolCalls { get; } = [];
         public bool Accepted { get; set; }
         public bool SawText { get; set; }
         public bool SawTools { get; set; }

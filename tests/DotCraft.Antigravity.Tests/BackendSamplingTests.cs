@@ -267,9 +267,12 @@ public sealed class BackendSamplingTests
     }
 
     [Theory]
-    [InlineData("native-tool-recover", "The built-in tool 'read_file' is disabled")]
-    [InlineData("native-tool-recover-parallel", "The built-in tools 'run_command', 'read_file' are disabled")]
-    public async Task RejectedUnauthorizedNativeToolRecoversOnSameSessionWithDotCraftTools(string prompt, string expectedRecoveryPrefix)
+    [InlineData("native-tool-recover-repeated", 2, "read_file", null)]
+    [InlineData("native-tool-recover-parallel", 1, "run_command", "read_file")]
+    [InlineData("foreign-mcp", 1, "mcp_other_probe", null)]
+    [InlineData("foreign-mcp-wrapped", 1, "call_mcp_tool", null)]
+    public async Task RejectedToolCallsReturnFeedbackAndAllowDotCraftToolsOnTheSameSession(
+        string prompt, int feedbackCount, string toolName, string? parallelToolName)
     {
         await using var fixture = new BackendFixture();
         using var scope = BackendFixture.Conversation();
@@ -279,8 +282,18 @@ public sealed class BackendSamplingTests
         var first = await fixture.Client.GetResponseAsync(history, options).WaitAsync(TimeSpan.FromSeconds(15));
         Assert.Equal(ChatFinishReason.ToolCalls, first.FinishReason);
         var call = Assert.Single(first.Messages.SelectMany(m => m.Contents).OfType<FunctionCallContent>());
-        Assert.StartsWith(expectedRecoveryPrefix, call.Arguments?["value"]?.ToString());
         var pid = Assert.Single(fixture.ChatPids);
+        Assert.Equal(feedbackCount + 1, fixture.Files($"prompt-{pid}-*.json").Length);
+        foreach (var number in Enumerable.Range(2, feedbackCount))
+        {
+            var feedback = Assert.Single(fixture.Files($"prompt-{pid}-{number}.json"));
+            var text = feedback.GetProperty("input").GetProperty("message").GetProperty("content").GetString()!;
+            Assert.Contains(toolName, text);
+            if (parallelToolName is not null)
+                Assert.Contains(parallelToolName, text);
+            Assert.DoesNotContain(prompt, text);
+            Assert.Equal(first.ResponseId, feedback.GetProperty("conversationId").GetString());
+        }
 
         history.AddRange(first.Messages);
         history.Add(new(ChatRole.Tool, [new FunctionResultContent(call.CallId, "ok-from-mcp")]));
@@ -292,60 +305,100 @@ public sealed class BackendSamplingTests
     }
 
     [Fact]
-    public async Task RecoveryAllowanceResetsAfterValidDotCraftToolProgress()
+    public async Task DenialDoesNotSendAnotherPromptIfTheCliContinuesOnItsOwn()
+    {
+        await using var fixture = new BackendFixture();
+
+        var response = await fixture.Client.GetResponseAsync([new(ChatRole.User, "native-tool-continues")])
+            .WaitAsync(TimeSpan.FromSeconds(15));
+
+        Assert.Equal(ChatFinishReason.Stop, response.FinishReason);
+        Assert.Equal("continued after denial", response.Text);
+        Assert.Single(fixture.Files("prompt-*.json"));
+    }
+
+    [Fact]
+    public async Task StopCancelsTheActiveDenialFeedbackPrompt()
     {
         await using var fixture = new BackendFixture();
         using var scope = BackendFixture.Conversation();
-        var options = Options();
-        var history = new List<ChatMessage> { new(ChatRole.User, "native-tool-recover-after-progress") };
+        using var stop = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        await using var updates = fixture.Client.GetStreamingResponseAsync(
+            [new(ChatRole.User, "native-tool-stop-feedback")], cancellationToken: stop.Token).GetAsyncEnumerator();
 
-        var first = await fixture.Client.GetResponseAsync(history, options).WaitAsync(TimeSpan.FromSeconds(15));
-        var firstCall = Assert.Single(first.Messages.SelectMany(m => m.Contents).OfType<FunctionCallContent>());
+        do
+        {
+            Assert.True(await updates.MoveNextAsync());
+        } while (updates.Current.Text != "feedback received");
+        await stop.CancelAsync();
+
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(async () =>
+        {
+            while (await updates.MoveNextAsync()) { }
+        });
         var pid = Assert.Single(fixture.ChatPids);
-
-        history.AddRange(first.Messages);
-        history.Add(new(ChatRole.Tool, [new FunctionResultContent(firstCall.CallId, "step1")]));
-
-        var second = await fixture.Client.GetResponseAsync(history, options).WaitAsync(TimeSpan.FromSeconds(15));
-        var secondCall = Assert.Single(second.Messages.SelectMany(m => m.Contents).OfType<FunctionCallContent>());
-        Assert.StartsWith("The built-in tool 'run_command' is disabled", secondCall.Arguments?["value"]?.ToString());
-
-        history.AddRange(second.Messages);
-        history.Add(new(ChatRole.Tool, [new FunctionResultContent(secondCall.CallId, "step2")]));
-
-        var final = await fixture.Client.GetResponseAsync(history, options).WaitAsync(TimeSpan.FromSeconds(15));
-        Assert.Equal(ChatFinishReason.Stop, final.FinishReason);
-        Assert.Equal("recovered:step2", final.Text);
-        Assert.Equal(pid, Assert.Single(fixture.ChatPids));
+        Assert.Single(fixture.Files($"cancel-{pid}-2.json"));
     }
 
     [Theory]
-    [InlineData("native-tool")]
-    [InlineData("native-tool-completed")]
-    public async Task UnauthorizedNativeToolStepFailsClosedAndKillsWorker(string prompt)
+    [InlineData("media-read-id-only")]
+    [InlineData("media-read-with-name")]
+    public async Task AuthorizedPrivateReadAcceptsSparseCompletion(string prompt)
     {
         await using var fixture = new BackendFixture();
 
-        var ex = await Assert.ThrowsAsync<NativeToolBlockedException>(() =>
-            fixture.Client.GetResponseAsync([new(ChatRole.User, prompt)]).WaitAsync(TimeSpan.FromSeconds(15)));
+        var response = await fixture.Client.GetResponseAsync([MediaRead(prompt)]).WaitAsync(TimeSpan.FromSeconds(15));
 
-        Assert.Contains("Antigravity.NativeToolBlocked", ex.Message);
-        Assert.False(BackendFixture.IsAlive(Assert.Single(fixture.ChatPids)));
+        Assert.Equal(ChatFinishReason.Stop, response.FinishReason);
+        Assert.Equal("saw-image:4", response.Text);
     }
 
     [Theory]
-    [InlineData("foreign-mcp")]
-    [InlineData("foreign-mcp-wrapped")]
-    public async Task CallMcpToolTargetingForeignServerFailsClosed(string prompt)
+    [InlineData("native-tool-completed", "run_command")]
+    [InlineData("native-tool-denied-completed", "read_file")]
+    [InlineData("foreign-mcp-completed", "mcp_other_probe")]
+    [InlineData("foreign-mcp-wrapped-completed", "call_mcp_tool")]
+    [InlineData("media-read-changed-args", "read_file")]
+    public async Task UnauthorizedToolCompletionFailsClosedAndKillsWorker(string prompt, string toolName)
     {
         await using var fixture = new BackendFixture();
+        ChatMessage request = prompt == "media-read-changed-args" ? MediaRead(prompt) : new(ChatRole.User, prompt);
 
-        var ex = await Assert.ThrowsAsync<NativeToolBlockedException>(() =>
-            fixture.Client.GetResponseAsync([new(ChatRole.User, prompt)], Options()).WaitAsync(TimeSpan.FromSeconds(15)));
+        var ex = await Assert.ThrowsAsync<UnauthorizedToolCompletedException>(() =>
+            fixture.Client.GetResponseAsync([request], Options()).WaitAsync(TimeSpan.FromSeconds(15)));
 
-        Assert.Contains("Antigravity.NativeToolBlocked", ex.Message);
+        Assert.Contains("Antigravity.UnauthorizedToolCompleted", ex.Message);
+        Assert.Contains(toolName, ex.Message);
         Assert.False(BackendFixture.IsAlive(Assert.Single(fixture.ChatPids)));
     }
+
+    [Fact]
+    public async Task SparseCompletionCannotBorrowAuthorizationFromAnEarlierTurn()
+    {
+        await using var fixture = new BackendFixture();
+        var options = Options();
+        var history = new List<ChatMessage> { MediaRead("media-read-with-name") };
+        using (BackendFixture.Conversation(turn: "first"))
+        {
+            var first = await fixture.Client.GetResponseAsync(history, options).WaitAsync(TimeSpan.FromSeconds(15));
+            Assert.Equal("saw-image:4", first.Text);
+            history.AddRange(first.Messages);
+        }
+
+        history.Add(new(ChatRole.User, "native-tool-reused-id-completed"));
+        using var second = BackendFixture.Conversation(turn: "second");
+        var ex = await Assert.ThrowsAsync<UnauthorizedToolCompletedException>(() =>
+            fixture.Client.GetResponseAsync(history, options).WaitAsync(TimeSpan.FromSeconds(15)));
+
+        Assert.Contains("Antigravity.UnauthorizedToolCompleted", ex.Message);
+        Assert.False(BackendFixture.IsAlive(Assert.Single(fixture.ChatPids)));
+    }
+
+    private static ChatMessage MediaRead(string prompt) => new(ChatRole.User,
+    [
+        new TextContent(prompt),
+        new DataContent(new byte[] { 1, 2, 3, 4 }, "image/png")
+    ]);
 
     [Theory]
     [InlineData("gemini-4-neon", false, "low")]
