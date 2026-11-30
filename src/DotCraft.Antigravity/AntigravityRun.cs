@@ -91,11 +91,13 @@ internal sealed class AntigravityRun : IAsyncDisposable, IAcpClientHandler
             directory, _settings.AllowAiCredits, _readPaths, ct, _configDirectory);
         var work = directory.EnsureSubdirectory("work");
         _workDir = work;
-        await directory.WriteAsync(Path.Combine("work", AntigravityRequest.RulesFileName),
-            _request.BuildRelayRulesMarkdown(_readPaths.Count > 0), ct);
-        var staleAgents = Path.Combine(work, ".agents");
-        if (Directory.Exists(staleAgents))
-            Directory.Delete(staleAgents, recursive: true);
+        var agents = Path.Combine(work, ".agents");
+        if (Directory.Exists(agents))
+            Directory.Delete(agents, recursive: true);
+        var relayPath = _request.UseCustomAgent
+            ? Path.Combine("work", ".agents", "agents", AntigravityRequest.RelayAgentName, "agent.md")
+            : Path.Combine("work", AntigravityRequest.RulesFileName);
+        await directory.WriteAsync(relayPath, _request.BuildRelayMarkdown(_readPaths.Count > 0), ct);
 
         if (_request.Tools.Count > 0)
         {
@@ -105,7 +107,10 @@ internal sealed class AntigravityRun : IAsyncDisposable, IAcpClientHandler
 
         var env = AntigravityEnvironment.BuildChildEnvironment(_home, explicitConfigDir: _configDirectory);
         env.Remove("ANTIGRAVITY_CONFIG_DIR");
-        _process = new(exe, work, ["acp", "--process-per-session"], env, pidFileDirectory: directory.Path);
+        string[] args = _request.UseCustomAgent
+            ? ["acp", "--process-per-session", "--agent", AntigravityRequest.RelayAgentName]
+            : ["acp", "--process-per-session"];
+        _process = new(exe, work, args, env, pidFileDirectory: directory.Path);
         _client = new AcpV1Client(
             new AntigravityAcpTransport(_process),
             this,

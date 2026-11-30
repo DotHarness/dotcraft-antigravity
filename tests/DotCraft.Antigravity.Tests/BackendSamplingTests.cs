@@ -181,12 +181,15 @@ public sealed class BackendSamplingTests
             await fixture.Client.GetResponseAsync(history, options).WaitAsync(TimeSpan.FromSeconds(15));
 
             var capture = fixture.Capture;
-            var rulesMd = capture.GetProperty("rulesMarkdown").GetString()!;
-            Assert.False(capture.GetProperty("hasCustomAgents").GetBoolean());
-            Assert.Contains("dotcraft instructions", rulesMd);
-            Assert.Contains("workspace instructions", rulesMd);
-            Assert.Contains("developer instructions", rulesMd);
-            Assert.Contains("You must call the Inspect tool", rulesMd);
+            var agent = capture.GetProperty("agentMarkdown").GetString()!;
+            Assert.Equal(JsonValueKind.Null, capture.GetProperty("rulesMarkdown").ValueKind);
+            Assert.Contains("excludeDefaultComponents: true", agent);
+            Assert.Contains("inheritCustomizations: true", agent);
+            Assert.Contains("tools: []", agent);
+            Assert.Contains("dotcraft instructions", agent);
+            Assert.Contains("workspace instructions", agent);
+            Assert.Contains("developer instructions", agent);
+            Assert.Contains("You must call the Inspect tool", agent);
 
             var settings = capture.GetProperty("settings");
             Assert.True(settings.GetProperty("useG1Credits").GetBoolean());
@@ -213,7 +216,8 @@ public sealed class BackendSamplingTests
             var args = capture.GetProperty("args").EnumerateArray().Select(a => a.GetString()).ToArray();
             Assert.Equal("acp", args[0]);
             Assert.Contains("--process-per-session", args);
-            Assert.DoesNotContain("--agent", args);
+            Assert.Contains("--agent", args);
+            Assert.Equal("dotcraft-relay", args[Array.IndexOf(args, "--agent") + 1]);
             Assert.Equal(1, capture.GetProperty("mcpServerCount").GetInt32());
             Assert.False(File.Exists(Path.Combine(capture.GetProperty("cwd").GetString()!, ".agents", "mcp_config.json")));
             Assert.DoesNotContain("--dangerously-skip-permissions", args);
@@ -246,6 +250,8 @@ public sealed class BackendSamplingTests
 
         var first = await fixture.Client.GetResponseAsync(history).WaitAsync(TimeSpan.FromSeconds(15));
         var firstPid = Assert.Single(fixture.ChatPids);
+        var firstAgent = fixture.Capture.GetProperty("agentMarkdown").GetString()!;
+        Assert.Contains("inheritCustomizations: false", firstAgent);
 
         history.AddRange(first.Messages);
         history.Add(new(ChatRole.User,
@@ -261,6 +267,9 @@ public sealed class BackendSamplingTests
         var respawned = fixture.Files("capture-*.json").Single(c => c.GetProperty("pid").GetInt32() != firstPid);
         Assert.Equal(first.ResponseId, respawned.GetProperty("resume").GetString());
         Assert.Equal(first.ResponseId, second.ResponseId);
+        var agent = respawned.GetProperty("agentMarkdown").GetString()!;
+        Assert.Contains("inheritCustomizations: true", agent);
+        Assert.Contains("tools: [view_file]", agent);
         var allowRules = respawned.GetProperty("settings").GetProperty("permissions").GetProperty("allow")
             .EnumerateArray().Select(e => e.GetString()!).ToArray();
         Assert.Contains(allowRules, rule => rule.StartsWith("read_file(", StringComparison.Ordinal) && rule.EndsWith(".png)", StringComparison.Ordinal));

@@ -24,7 +24,8 @@ internal sealed record AntigravitySettings(
     string ExecutablePath = "agy",
     int IdleTimeoutSeconds = 900,
     bool AllowAiCredits = false,
-    int RequestTimeoutSeconds = 300)
+    int RequestTimeoutSeconds = 300,
+    bool UseCustomAgent = true)
 {
     public static AntigravitySettings Read(JsonElement json)
     {
@@ -35,11 +36,12 @@ internal sealed record AntigravitySettings(
         var idle = ReadInt(json, "idleTimeoutSeconds", 900);
         var credits = ReadBool(json, "allowAiCredits", false);
         var timeout = ReadInt(json, "requestTimeoutSeconds", 300);
+        var useCustomAgent = ReadBool(json, "useCustomAgent", true);
 
         if (string.IsNullOrWhiteSpace(executable) || idle is < 10 or > 3600 || timeout is < 30 or > 1800)
             throw new ArgumentException("Antigravity.InvalidSettings: executablePath, idleTimeoutSeconds, or requestTimeoutSeconds is invalid.");
 
-        return new(executable.Trim(), idle, credits, timeout);
+        return new(executable.Trim(), idle, credits, timeout, useCustomAgent);
     }
 
     private static string ReadString(JsonElement json, string name, string fallback) =>

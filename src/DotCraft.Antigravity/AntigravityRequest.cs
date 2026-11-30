@@ -12,6 +12,7 @@ namespace DotCraft.Antigravity;
 internal sealed class AntigravityRequest
 {
     public const string RulesFileName = "AGENTS.md";
+    public const string RelayAgentName = "dotcraft-relay";
 
     public EffectiveModelRuntime Runtime { get; }
     public ChatMessage[] Messages { get; }
@@ -19,7 +20,7 @@ internal sealed class AntigravityRequest
     public string SystemPrompt { get; }
     public string ModelSlug { get; }
     public string? EffortToken { get; }
-    public bool AllowAiCredits { get; }
+    public bool UseCustomAgent { get; }
     public string ResumeFingerprint { get; }
     public JsonArray History { get; }
 
@@ -28,11 +29,11 @@ internal sealed class AntigravityRequest
         IEnumerable<ChatMessage> messages,
         ChatOptions? options,
         AntigravityModels models,
-        bool allowAiCredits)
+        AntigravitySettings settings)
     {
         Runtime = runtime;
         Messages = messages.ToArray();
-        AllowAiCredits = allowAiCredits;
+        UseCustomAgent = settings.UseCustomAgent;
         Tools = new(options?.ToolMode == ChatToolMode.None ? [] : options?.Tools ?? []);
 
         var requestedModel = !string.IsNullOrWhiteSpace(options?.ModelId) ? options.ModelId!.Trim() : runtime.Model;
@@ -52,16 +53,32 @@ internal sealed class AntigravityRequest
             .Where(t => !string.IsNullOrWhiteSpace(t)));
 
         History = Snapshot(Messages, reasoning: false);
-        ResumeFingerprint = new JsonArray("default-agent", SystemPrompt, Tools.Schema, AllowAiCredits)
+        ResumeFingerprint = new JsonArray(UseCustomAgent ? "custom-agent" : "default-agent", SystemPrompt, Tools.Schema, settings.AllowAiCredits)
             .ToJsonString(AntigravityJson.Compact);
     }
 
-    public string BuildRelayRulesMarkdown(bool allowPrivateReads)
+    public string BuildRelayMarkdown(bool allowPrivateReads)
     {
         var body = string.IsNullOrWhiteSpace(SystemPrompt)
             ? "You are a helpful assistant."
             : SystemPrompt;
         var relay = new StringBuilder();
+        if (UseCustomAgent)
+        {
+            relay.AppendLine($"""
+                ---
+                name: {RelayAgentName}
+                description: DotCraft model relay
+                mainAgent: true
+                subagent: false
+                excludeDefaultComponents: true
+                inheritCustomizations: {(Tools.Count > 0 || allowPrivateReads ? "true" : "false")}
+                tools: {(allowPrivateReads ? "[view_file]" : "[]")}
+                ---
+                """);
+            relay.AppendLine();
+        }
+
         relay.AppendLine("# DotCraft model relay");
         relay.AppendLine("You run as the model backend inside DotCraft, not as a standalone Antigravity CLI agent. The DotCraft instructions below take precedence over default CLI behavior.");
         relay.AppendLine("- Your working directory is an empty private sandbox, not the user's repository. Never construct or cite file paths or links from this sandbox working directory. Use only paths provided in DotCraft instructions or tool results.");
@@ -70,7 +87,10 @@ internal sealed class AntigravityRequest
         else
             relay.AppendLine("- Do not invoke any built-in Antigravity tools. Answer directly with text.");
         if (allowPrivateReads)
-            relay.AppendLine("- The one exception to the built-in tool restriction is reading explicitly provided private attachments or conversation handoff files with `read_file` or `view_file`.");
+        {
+            var reader = UseCustomAgent ? "`view_file`" : "`read_file` or `view_file`";
+            relay.AppendLine($"- The one exception to the built-in tool restriction is reading explicitly provided private attachments or conversation handoff files with {reader}.");
+        }
         relay.AppendLine();
         relay.Append(body);
         return relay.ToString();

@@ -6,8 +6,10 @@ namespace DotCraft.Antigravity.Tests;
 
 public sealed class BackendHandoffTests
 {
-    [Fact]
-    public async Task ColdHandoffKeepsRecentToolRoundInlineAndResumesAfterRestart()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task ColdHandoffResumesNativeConversationOnlyInTheSameAgentMode(bool switchToDefault)
     {
         await using var fixture = new BackendFixture(idleTimeoutSeconds: 120);
         using var scope = BackendFixture.Conversation();
@@ -18,8 +20,10 @@ public sealed class BackendHandoffTests
         const string recentProgress = "The checks are complete. Publishing is next.";
         const string currentInput = "Continue with the next step.";
         const string nextInput = "Confirm the final status.";
+        const string instructions = "Keep the summary brief.";
         var history = new List<ChatMessage>
         {
+            new(ChatRole.System, instructions),
             new(ChatRole.User, "Inspect the initial state."),
             new(ChatRole.Assistant, [new FunctionCallContent("call-archive", archivedCall)]),
             new(ChatRole.Tool, [new FunctionResultContent("call-archive", new string('x', 48 * 1024) + archivedResult)]),
@@ -54,22 +58,45 @@ public sealed class BackendHandoffTests
         Assert.DoesNotContain(recentProgress, archive);
         Assert.DoesNotContain(currentInput, archive);
         AssertReadAccess(cold, handoff);
+        Assert.Contains("tools: [view_file]", cold.GetProperty("agentMarkdown").GetString()!);
 
-        await fixture.RestartAsync();
+        var settings = switchToDefault
+            ? AntigravitySettings.Read(JsonSerializer.Deserialize<JsonElement>("""{"useCustomAgent": false}"""))
+            : null;
+        await fixture.RestartAsync(settings);
         history.AddRange(first.Messages);
         history.Add(new(ChatRole.User, nextInput));
 
         var next = await fixture.Client.GetResponseAsync(history).WaitAsync(TimeSpan.FromSeconds(15));
 
         var coldPid = cold.GetProperty("pid").GetInt32();
-        var resume = Assert.Single(fixture.Files("capture-*.json"),
+        var launch = Assert.Single(fixture.Files("capture-*.json"),
             capture => capture.GetProperty("pid").GetInt32() != coldPid);
-        Assert.Equal(conversationId, resume.GetProperty("resume").GetString());
-        Assert.Equal(conversationId, next.ResponseId);
-        Assert.Equal(work, resume.GetProperty("cwd").GetString());
-        Assert.Equal(nextInput, Input(resume));
-        AssertReadAccess(resume, handoff);
-        Assert.Equal(archive, await File.ReadAllTextAsync(handoff));
+        if (!switchToDefault)
+        {
+            Assert.Equal(conversationId, launch.GetProperty("resume").GetString());
+            Assert.Equal(conversationId, next.ResponseId);
+            Assert.Equal(work, launch.GetProperty("cwd").GetString());
+            Assert.Equal(nextInput, Input(launch));
+            AssertReadAccess(launch, handoff);
+            Assert.Equal(archive, await File.ReadAllTextAsync(handoff));
+            return;
+        }
+
+        Assert.NotEqual(conversationId, next.ResponseId);
+        Assert.Equal(JsonValueKind.Null, launch.GetProperty("resume").ValueKind);
+        Assert.Equal(JsonValueKind.Null, launch.GetProperty("agentMarkdown").ValueKind);
+        Assert.Contains(instructions, launch.GetProperty("rulesMarkdown").GetString()!);
+        Assert.DoesNotContain("--agent", launch.GetProperty("args").EnumerateArray().Select(arg => arg.GetString()));
+        var newWork = launch.GetProperty("cwd").GetString()!;
+        Assert.NotEqual(work, newWork);
+        var newHandoff = Path.Combine(newWork, Path.GetFileName(handoff));
+        Assert.Contains(archivedResult, await File.ReadAllTextAsync(newHandoff));
+        var newPrompt = Input(launch);
+        Assert.Contains(newHandoff.Replace('\\', '/'), newPrompt.Replace('\\', '/'));
+        Assert.Contains(recentResult, newPrompt);
+        Assert.Contains(nextInput, newPrompt);
+        AssertReadAccess(launch, newHandoff);
     }
 
     [Fact]
@@ -102,13 +129,8 @@ public sealed class BackendHandoffTests
             .Where(rule => rule.StartsWith("read_file(", StringComparison.Ordinal)
                 || rule.StartsWith("view_file(", StringComparison.Ordinal))
             .ToArray();
-        Assert.NotEmpty(readRules);
         var exactPath = path.Replace('\\', '/');
         var expectedRules = new[] { $"read_file({exactPath})", $"view_file({exactPath})" };
-        Assert.All(readRules, rule => Assert.Contains(rule, expectedRules));
-
-        Assert.False(capture.GetProperty("hasCustomAgents").GetBoolean());
-        var rules = capture.GetProperty("rulesMarkdown").GetString()!;
-        Assert.Contains("private attachments or conversation handoff files", rules);
+        Assert.Equal(expectedRules.Order(), readRules.Order());
     }
 }

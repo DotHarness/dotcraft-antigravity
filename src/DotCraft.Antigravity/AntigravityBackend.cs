@@ -555,7 +555,7 @@ internal sealed class AntigravityBackend : IModelBackendSource, IModelBackend, I
             [EnumeratorCancellation] CancellationToken cancellationToken = default)
         {
             using var linked = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, stopping);
-            var request = new AntigravityRequest(runtime, messages, options, backend._models, backend._settings.AllowAiCredits);
+            var request = new AntigravityRequest(runtime, messages, options, backend._models, backend._settings);
             await backend.CheckReadyAsync(account, request, linked.Token);
             await foreach (var update in backend.SampleAsync(request, linked.Token))
                 yield return update;
