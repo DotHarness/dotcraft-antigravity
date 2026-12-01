@@ -12,6 +12,7 @@ internal sealed partial class FakeAcp(string[] args, string root, string cwd)
     private readonly ConcurrentDictionary<string, TaskCompletionSource<string?>> _permissions = new();
     private readonly int _pid = Environment.ProcessId;
     private readonly string _home = Environment.GetEnvironmentVariable("HOME") ?? "";
+    private readonly bool _modelVariants = File.Exists(Path.Combine(root, "fake-acp-model-variants"));
     private string? _resume;
     private string _conversation = "";
     private string _model = "gemini-4-neon";
@@ -59,6 +60,11 @@ internal sealed partial class FakeAcp(string[] args, string root, string cwd)
                         break;
                     case "session/set_config_option":
                         var configId = input!["configId"]!.ToString();
+                        lock (_output)
+                        {
+                            if (_active is not null)
+                                Save($"config-while-active-{_pid}.json", new { configId, value = input["value"]!.ToString() });
+                        }
                         if (configId == "thought_level"
                             && File.Exists(Path.Combine(root, "fake-reject-effort")))
                         {
@@ -108,6 +114,8 @@ internal sealed partial class FakeAcp(string[] args, string root, string cwd)
     {
         _resume = input["sessionId"]?.ToString();
         _conversation = _resume ?? $"conv-{_pid}";
+        if (_modelVariants)
+            _model = "gemini-4-neon-medium";
         var nativeSession = Path.Combine(GeminiDir, "fake-native-session");
         var sources = input["mcpServers"]?.AsArray();
         _serverCount = sources?.Count ?? 0;
@@ -149,14 +157,16 @@ internal sealed partial class FakeAcp(string[] args, string root, string cwd)
 
     private object[] ConfigOptions()
     {
-        string[] gemini = ["gemini-4-neon", "gemini-3.8-flash"];
+        string[] gemini = _modelVariants
+            ? ["gemini-4-neon-medium", "gemini-4-neon-high"]
+            : ["gemini-4-neon", "gemini-3.8-flash"];
         var model = new
         {
             type = "select", id = "model", name = "Model", category = "model", currentValue = _model,
             options = gemini.Append("claude-sonnet-4-6").Append("gpt-oss-120b")
                 .Select(value => new { value, name = value }).ToArray()
         };
-        if (_model.StartsWith("claude", StringComparison.Ordinal))
+        if (_modelVariants || _model.StartsWith("claude", StringComparison.Ordinal))
             return [model];
 
         var thinking = new

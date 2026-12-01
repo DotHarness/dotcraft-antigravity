@@ -1,4 +1,5 @@
 using System.Text.Json;
+using DotCraft.Configuration;
 using DotHarness.Acp.V1;
 
 namespace DotCraft.Antigravity;
@@ -11,6 +12,7 @@ internal sealed class AntigravityAcpSession(AcpV1Client client)
     private SessionConfigOption[] _config = [];
 
     public string Id { get; private set; } = "";
+    public string? ModelId { get; private set; }
     public bool IsOpen => Id.Length > 0 && !client.Connection.Completion.IsCompleted;
     public bool SupportsImagePrompt { get; private set; }
 
@@ -68,19 +70,42 @@ internal sealed class AntigravityAcpSession(AcpV1Client client)
         var model = Option("model");
         if (model is null)
             throw new InvalidDataException("Antigravity.AcpModelConfig: The CLI did not publish a model selector.");
-        var (baseId, _, _) = AntigravityModels.SplitEffortSuffix(request.ModelSlug);
-        var values = Values(model).ToHashSet(StringComparer.Ordinal);
-        var selectedModel = values.Contains(baseId) ? baseId : values.Contains(request.ModelSlug) ? request.ModelSlug : baseId;
-        await SetOptionAsync(model, selectedModel, ct);
+        await SetOptionAsync(model, SelectModelValue(model, request.ModelId, request.Effort), ct);
 
-        if (request.EffortToken is { } effort && Option("thought_level") is { } thought)
+        if (request.Effort is { } effort && Option("thought_level") is { } thought)
         {
             var levels = Values(thought).ToHashSet(StringComparer.Ordinal);
-            if (!levels.Contains(effort))
-                throw new InvalidDataException("Antigravity.AcpEffortConfig: The selected model does not offer the requested thinking level.");
-            await SetOptionAsync(thought, effort, ct);
+            var candidates = effort == ProviderReasoningEffort.None ? Enum.GetValues<ProviderReasoningEffort>() : [effort];
+            var value = candidates.Select(level => level.ToToken()).FirstOrDefault(levels.Contains)
+                ?? throw UnsupportedEffort();
+            await SetOptionAsync(thought, value, ct);
         }
+
+        ModelId = request.ModelId;
     }
+
+    private static string SelectModelValue(SessionConfigOptionSelectPayload model, string modelId, ProviderReasoningEffort? effort)
+    {
+        var values = Values(model).ToArray();
+        if (values.Contains(modelId, StringComparer.Ordinal))
+            return modelId;
+
+        var variants = values.Select(value => (Value: value, Selection: AntigravityModels.SplitEffortSuffix(value)))
+            .Where(option => option.Selection.BaseId == modelId && option.Selection.Effort is not null)
+            .ToArray();
+        if (variants.Length == 0)
+            return modelId;
+
+        if (effort == ProviderReasoningEffort.None)
+            return variants.MinBy(variant => variant.Selection.Effort).Value;
+        if (effort is not null)
+            return variants.FirstOrDefault(variant => variant.Selection.Effort == effort).Value ?? throw UnsupportedEffort();
+
+        return variants.FirstOrDefault(variant => variant.Value == model.CurrentValue.Value).Value ?? variants[0].Value;
+    }
+
+    private static InvalidDataException UnsupportedEffort() =>
+        new("Antigravity.AcpEffortConfig: The selected model does not offer the requested thinking level.");
 
     public Task<PromptResponse> PromptAsync(ContentBlock[] content, CancellationToken ct) =>
         client.Agent.SessionPromptAsync(new PromptRequest { SessionId = Id, Prompt = content }, ct);

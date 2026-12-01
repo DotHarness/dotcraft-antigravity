@@ -431,7 +431,6 @@ public sealed class BackendSamplingTests
     [InlineData("instructions")]
     [InlineData("window")]
     [InlineData("thread")]
-    [InlineData("model")]
     [InlineData("tool-schema")]
     public async Task ChangedConversationRebuildsFromCompleteHostHistory(string change)
     {
@@ -453,15 +452,11 @@ public sealed class BackendSamplingTests
         if (change == "history") history[0] = new(ChatRole.User, "changed parallel");
         if (change == "instructions") options.Instructions = "new instructions";
         if (change == "tool-schema") options.Tools!.Add(AIFunctionFactory.Create(() => "new tool", "Extra"));
-        using var client = change == "model"
-            ? fixture.Provider.CreateChatClient(fixture.Runtime with { Model = "claude-sonnet-4-6" })
-            : null;
-        var activeClient = client ?? fixture.Client;
         using var nextScope = BackendFixture.Conversation(
             change == "thread" ? "fork" : "thread",
             change == "window" ? "new-window" : "window");
 
-        var response = await activeClient.GetResponseAsync(history, options).WaitAsync(TimeSpan.FromSeconds(15));
+        var response = await fixture.Client.GetResponseAsync(history, options).WaitAsync(TimeSpan.FromSeconds(15));
 
         Assert.Equal("完成 ✓", response.Text);
         Assert.Equal(2, fixture.ChatPids.Length);

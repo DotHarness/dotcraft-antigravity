@@ -18,8 +18,8 @@ internal sealed class AntigravityRequest
     public ChatMessage[] Messages { get; }
     public AntigravityTools Tools { get; }
     public string SystemPrompt { get; }
-    public string ModelSlug { get; }
-    public string? EffortToken { get; }
+    public string ModelId { get; }
+    public ProviderReasoningEffort? Effort { get; }
     public bool UseCustomAgent { get; }
     public string ResumeFingerprint { get; }
     public JsonArray History { get; }
@@ -28,7 +28,6 @@ internal sealed class AntigravityRequest
         EffectiveModelRuntime runtime,
         IEnumerable<ChatMessage> messages,
         ChatOptions? options,
-        AntigravityModels models,
         AntigravitySettings settings)
     {
         Runtime = runtime;
@@ -40,8 +39,9 @@ internal sealed class AntigravityRequest
         if (string.IsNullOrWhiteSpace(requestedModel))
             throw new ArgumentException("Antigravity.MissingModel: A model ID is required.");
 
-        var effort = ResolveEffort(options);
-        (ModelSlug, EffortToken) = models.ResolveLaunchModel(requestedModel, effort);
+        var (modelId, suffixEffort) = AntigravityModels.SplitEffortSuffix(requestedModel);
+        ModelId = modelId;
+        Effort = ResolveEffort(options) ?? suffixEffort;
 
         SystemPrompt = string.Join("\n\n", new[] { options?.Instructions }
             .Concat(Messages.Where(IsInstruction).Select(m => m.Text))

@@ -10,15 +10,15 @@ internal sealed partial class AntigravityModels
     public const int ClaudeContextWindow = 1_000_000;
     public const int GptOssContextWindow = 131_072;
 
-    private static readonly (string Suffix, ProviderReasoningEffort Effort, string Token)[] EffortSuffixes =
+    private static readonly (string Suffix, ProviderReasoningEffort Effort)[] EffortSuffixes =
     [
-        ("-extra-high", ProviderReasoningEffort.ExtraHigh, "xhigh"),
-        ("-xhigh", ProviderReasoningEffort.ExtraHigh, "xhigh"),
-        ("-extra-low", ProviderReasoningEffort.Low, "low"),
-        ("-max", ProviderReasoningEffort.Max, "max"),
-        ("-high", ProviderReasoningEffort.High, "high"),
-        ("-medium", ProviderReasoningEffort.Medium, "medium"),
-        ("-low", ProviderReasoningEffort.Low, "low")
+        ("-extra-high", ProviderReasoningEffort.ExtraHigh),
+        ("-xhigh", ProviderReasoningEffort.ExtraHigh),
+        ("-extra-low", ProviderReasoningEffort.Low),
+        ("-max", ProviderReasoningEffort.Max),
+        ("-high", ProviderReasoningEffort.High),
+        ("-medium", ProviderReasoningEffort.Medium),
+        ("-low", ProviderReasoningEffort.Low)
     ];
 
     private static readonly string[] SkipPrefixes = ["error:", "usage:", "available models:", "warning:", "--", "fetching"];
@@ -53,49 +53,16 @@ internal sealed partial class AntigravityModels
         var snapshot = Current;
         var clean = modelId.Trim();
         if (snapshot.ById.TryGetValue(clean, out var exact)) return exact;
-        var (baseId, _, _) = SplitEffortSuffix(clean);
+        var (baseId, _) = SplitEffortSuffix(clean);
         if (snapshot.ById.TryGetValue(baseId, out var grouped)) return grouped;
         return BuildSyntheticEntry(baseId, null, []);
-    }
-
-    public (string ModelSlug, string? EffortToken) ResolveLaunchModel(string requestedModel, ProviderReasoningEffort? requestedEffort)
-    {
-        var clean = requestedModel.Trim();
-        var snapshot = Current;
-
-        if (snapshot.ExactSlugs.TryGetValue(clean, out var directEntry))
-        {
-            if (directEntry.Effort is { } directEffort)
-                return (clean, ToCliEffortToken(directEffort));
-            return (clean, null);
-        }
-
-        var (baseId, suffixEffort, _) = SplitEffortSuffix(clean);
-        if (snapshot.VariantsByBase.TryGetValue(baseId, out var variants))
-        {
-            if (variants.Count == 0)
-                return (baseId, null);
-
-            var target = NormalizeRequestedEffort(requestedEffort ?? suffixEffort, variants);
-            return (variants[target], ToCliEffortToken(target));
-        }
-
-        // Unknown custom model: pass through verbatim; only forward --effort when a suffix or explicit effort exists.
-        if (suffixEffort is { } fallbackSuffix)
-            return (clean, ToCliEffortToken(fallbackSuffix));
-
-        if (requestedEffort is { } explicitEffort and not ProviderReasoningEffort.None)
-            return (clean, ToCliEffortToken(explicitEffort));
-
-        return (clean, null);
     }
 
     public static CatalogSnapshot Parse(string text, DateTimeOffset observedAt)
     {
         var order = new List<string>();
         var displayNames = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
-        var variantsByBase = new Dictionary<string, Dictionary<ProviderReasoningEffort, string>>(StringComparer.OrdinalIgnoreCase);
-        var exactSlugs = new Dictionary<string, (string BaseId, ProviderReasoningEffort? Effort)>(StringComparer.OrdinalIgnoreCase);
+        var effortsByModel = new Dictionary<string, HashSet<ProviderReasoningEffort>>(StringComparer.OrdinalIgnoreCase);
 
         foreach (var raw in text.Split('\n'))
         {
@@ -109,18 +76,17 @@ internal sealed partial class AntigravityModels
 
             var slug = match.Groups[1].Value;
             var label = match.Groups[2].Value.Trim();
-            var (baseId, effort, _) = SplitEffortSuffix(slug);
+            var (baseId, effort) = SplitEffortSuffix(slug);
 
-            if (!variantsByBase.TryGetValue(baseId, out var variants))
+            if (!effortsByModel.TryGetValue(baseId, out var efforts))
             {
-                variants = [];
-                variantsByBase[baseId] = variants;
+                efforts = [];
+                effortsByModel[baseId] = efforts;
                 order.Add(baseId);
             }
 
-            exactSlugs[slug] = (baseId, effort);
             if (effort is { } eff)
-                variants.TryAdd(eff, slug);
+                efforts.Add(eff);
 
             if (!string.IsNullOrWhiteSpace(label) && !displayNames.ContainsKey(baseId))
                 displayNames[baseId] = StripEffortSuffixFromDisplayName(label);
@@ -131,72 +97,25 @@ internal sealed partial class AntigravityModels
 
         foreach (var baseId in order)
         {
-            var variants = variantsByBase[baseId];
-            var sortedEfforts = variants.Keys.OrderBy(EffortRank).ToArray();
+            var sortedEfforts = effortsByModel[baseId].Order().ToArray();
             displayNames.TryGetValue(baseId, out var display);
             var entry = BuildSyntheticEntry(baseId, display, sortedEfforts);
             entries.Add(entry);
             byId[baseId] = entry;
         }
 
-        return new CatalogSnapshot(entries, byId, variantsByBase, exactSlugs, "cli", observedAt);
+        return new CatalogSnapshot(entries, byId, "cli", observedAt);
     }
 
-    public static (string BaseId, ProviderReasoningEffort? Effort, string? Token) SplitEffortSuffix(string slug)
+    public static (string BaseId, ProviderReasoningEffort? Effort) SplitEffortSuffix(string slug)
     {
-        foreach (var (suffix, effort, token) in EffortSuffixes)
+        foreach (var (suffix, effort) in EffortSuffixes)
         {
             if (slug.Length > suffix.Length && slug.EndsWith(suffix, StringComparison.OrdinalIgnoreCase))
-                return (slug[..^suffix.Length], effort, token);
+                return (slug[..^suffix.Length], effort);
         }
-        return (slug, null, null);
+        return (slug, null);
     }
-
-    private static ProviderReasoningEffort NormalizeRequestedEffort(
-        ProviderReasoningEffort? requested,
-        Dictionary<ProviderReasoningEffort, string> supported)
-    {
-        var available = supported.Keys.OrderBy(EffortRank).ToArray();
-        if (requested is null)
-        {
-            if (supported.ContainsKey(ProviderReasoningEffort.High)) return ProviderReasoningEffort.High;
-            if (supported.ContainsKey(ProviderReasoningEffort.Medium)) return ProviderReasoningEffort.Medium;
-            return available[^1];
-        }
-
-        if (requested == ProviderReasoningEffort.None)
-            return available[0];
-
-        if (supported.ContainsKey(requested.Value))
-            return requested.Value;
-
-        var targetRank = EffortRank(requested.Value);
-        return available
-            .OrderBy(e => Math.Abs(EffortRank(e) - targetRank))
-            .ThenByDescending(EffortRank)
-            .First();
-    }
-
-    private static int EffortRank(ProviderReasoningEffort effort) => effort switch
-    {
-        ProviderReasoningEffort.None => 0,
-        ProviderReasoningEffort.Low => 1,
-        ProviderReasoningEffort.Medium => 2,
-        ProviderReasoningEffort.High => 3,
-        ProviderReasoningEffort.ExtraHigh => 4,
-        ProviderReasoningEffort.Max => 5,
-        _ => 2
-    };
-
-    private static string ToCliEffortToken(ProviderReasoningEffort effort) => effort switch
-    {
-        ProviderReasoningEffort.Low => "low",
-        ProviderReasoningEffort.Medium => "medium",
-        ProviderReasoningEffort.High => "high",
-        ProviderReasoningEffort.ExtraHigh => "xhigh",
-        ProviderReasoningEffort.Max => "max",
-        _ => "low"
-    };
 
     private static ModelCatalogEntry BuildSyntheticEntry(string baseId, string? displayName, ProviderReasoningEffort[] efforts)
     {
@@ -282,8 +201,6 @@ internal sealed partial class AntigravityModels
     internal sealed record CatalogSnapshot(
         IReadOnlyList<ModelCatalogEntry> Entries,
         IReadOnlyDictionary<string, ModelCatalogEntry> ById,
-        IReadOnlyDictionary<string, Dictionary<ProviderReasoningEffort, string>> VariantsByBase,
-        IReadOnlyDictionary<string, (string BaseId, ProviderReasoningEffort? Effort)> ExactSlugs,
         string Source,
         DateTimeOffset RefreshedAt);
 }

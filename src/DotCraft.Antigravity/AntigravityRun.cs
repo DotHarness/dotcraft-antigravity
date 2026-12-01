@@ -168,8 +168,7 @@ internal sealed class AntigravityRun : IAsyncDisposable, IAcpClientHandler
             if (_identity?.TurnId != identity?.TurnId || added is null
                 || added.Length < callIds.Length
                 || !added.Take(callIds.Length).All(n => n?["role"]?.GetValue<string>() == "tool" && n["content"]?["CallId"] is not null)
-                || !request.TryBuildSteerPrompt(added.AsSpan(callIds.Length), _session?.SupportsImagePrompt == true, out var guidance)
-                || _request.ModelSlug != request.ModelSlug || _request.EffortToken != request.EffortToken)
+                || !request.TryBuildSteerPrompt(added.AsSpan(callIds.Length), _session?.SupportsImagePrompt == true, out var guidance))
                 return ResumeOutcome.Incompatible;
 
             var results = request.Messages.Where(m => m.Role == ChatRole.Tool).SelectMany(m => m.Contents)
@@ -569,7 +568,7 @@ internal sealed class AntigravityRun : IAsyncDisposable, IAcpClientHandler
         {
             ResponseId = _session?.Id,
             MessageId = _session?.Id,
-            ModelId = _request.ModelSlug,
+            ModelId = _session?.ModelId,
             FinishReason = finish
         };
 
