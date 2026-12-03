@@ -76,8 +76,11 @@ public sealed class BackendResumeTests
         history.Add(new(ChatRole.User, interrupted));
 
         using (BackendFixture.Conversation(turn: "interrupted"))
-            await Assert.ThrowsAsync<InvalidOperationException>(() =>
+        {
+            var error = await Assert.ThrowsAsync<InvalidOperationException>(() =>
                 fixture.Client.GetResponseAsync(history, cancellationToken: deadline.Token));
+            Assert.StartsWith("Antigravity.InferenceFailed:", error.Message);
+        }
 
         var prompts = fixture.Files("prompt-*.json");
         Assert.Equal(2, prompts.Length);

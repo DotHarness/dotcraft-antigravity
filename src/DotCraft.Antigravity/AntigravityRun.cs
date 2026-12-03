@@ -98,7 +98,7 @@ internal sealed class AntigravityRun : IAsyncDisposable, IAcpClientHandler
         string[] args = ["acp", "--process-per-session", "--agent", AntigravityRequest.RelayAgentName];
         _process = new(exe, work, args, env, pidFileDirectory: directory.Path);
         _client = new AcpV1Client(
-            new AntigravityAcpTransport(_process),
+            new AntigravityAcpTransport(_process.Output, _process.Input.BaseStream),
             this,
             options: new AcpConnectionOptions
             {
