@@ -20,8 +20,19 @@ namespace DotCraft.Antigravity;
 internal sealed class AntigravityMcpServer(
     AntigravityTools tools,
     Action<FunctionCallContent> onToolCall,
-    CancellationToken stopping) : IAsyncDisposable
+    CancellationToken stopping,
+    PrivateDirectory? historyDirectory = null) : IAsyncDisposable
 {
+    private static readonly Tool HistoryTool = new()
+    {
+        Name = AntigravityHandoff.ToolName,
+        Description = "Read conversation evidence by entry ID. For another page, pass the returned nextOffset.",
+        InputSchema = JsonSerializer.Deserialize<JsonElement>(
+            """
+            {"type":"object","properties":{"entryId":{"type":"string","pattern":"^[0-9a-f]{32}$"},"offset":{"type":"integer","minimum":0}},"required":["entryId"],"additionalProperties":false}
+            """),
+    };
+
     private readonly ConcurrentDictionary<string, TaskCompletionSource<CallToolResult>> _pending = new(StringComparer.Ordinal);
     private WebApplication? _app;
 
@@ -30,6 +41,14 @@ internal sealed class AntigravityMcpServer(
 
     public async Task StartAsync(CancellationToken ct)
     {
+        var declaredTools = tools.ProtocolTools;
+        if (historyDirectory is not null)
+        {
+            if (tools.Contains(AntigravityHandoff.ToolName))
+                throw new InvalidOperationException("Antigravity.ToolCollision: The handoff tool name is reserved.");
+            declaredTools.Add(HistoryTool);
+        }
+
         var builder = WebApplication.CreateSlimBuilder(new WebApplicationOptions
         {
             Args = [],
@@ -43,7 +62,7 @@ internal sealed class AntigravityMcpServer(
         });
         builder.Services.AddMcpServer(options => options.ServerInfo = new() { Name = AntigravityTools.ServerName, Version = "0.3.1" })
             .WithHttpTransport(options => options.SessionMode = HttpServerSessionMode.Stateless)
-            .WithListToolsHandler((_, _) => ValueTask.FromResult(new ListToolsResult { Tools = tools.ProtocolTools }))
+            .WithListToolsHandler((_, _) => ValueTask.FromResult(new ListToolsResult { Tools = declaredTools }))
             .WithCallToolHandler(CallAsync);
 
         _app = builder.Build();
@@ -75,6 +94,12 @@ internal sealed class AntigravityMcpServer(
     private async ValueTask<CallToolResult> CallAsync(RequestContext<CallToolRequestParams> context, CancellationToken ct)
     {
         var request = context.Params;
+        if (request is not null && historyDirectory is not null && request.Name == AntigravityHandoff.ToolName)
+        {
+            using var linked = CancellationTokenSource.CreateLinkedTokenSource(ct, stopping);
+            return await ReadHistoryAsync(historyDirectory, request.Arguments, linked.Token);
+        }
+
         if (request is null || !tools.Contains(request.Name))
             throw new McpProtocolException("Declared DotCraft tool is required.", McpErrorCode.InvalidParams);
 
@@ -102,6 +127,26 @@ internal sealed class AntigravityMcpServer(
             _pending.TryRemove(callId, out _);
             throw;
         }
+    }
+
+    private static async ValueTask<CallToolResult> ReadHistoryAsync(
+        PrivateDirectory directory, IDictionary<string, JsonElement>? args, CancellationToken ct)
+    {
+        long offset = 0;
+        if (args is null || args.Keys.Any(key => key is not ("entryId" or "offset"))
+            || !args.TryGetValue("entryId", out var id) || id.ValueKind != JsonValueKind.String
+            || (args.TryGetValue("offset", out var position) &&
+                (position.ValueKind != JsonValueKind.Number || !position.TryGetInt64(out offset))))
+        {
+            throw new McpProtocolException("A handoff entry ID and optional offset are required.", McpErrorCode.InvalidParams);
+        }
+
+        var page = await AntigravityHandoff.ReadPageAsync(directory, id.GetString(), offset, ct);
+        if (page is null)
+            throw new McpProtocolException("The handoff entry or offset is not available.", McpErrorCode.InvalidParams);
+        return AntigravityContent.McpResult(
+            JsonSerializer.Serialize(new { text = page.Text, nextOffset = page.NextOffset }, AntigravityJson.Compact),
+            isError: false);
     }
 
     public void CancelPending()

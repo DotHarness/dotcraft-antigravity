@@ -118,7 +118,7 @@ public sealed class BackendToolGuidanceTests
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
-    public async Task IncompatibleToolBatchesStillReplayHistory(bool wrongCallId)
+    public async Task InvalidToolBatchFallsBackButUnsupportedSteerDoesNotDispatch(bool wrongCallId)
     {
         await using var fixture = new BackendFixture();
         using var scope = BackendFixture.Conversation();
@@ -139,6 +139,15 @@ public sealed class BackendToolGuidanceTests
             ? new(ChatRole.User, "queued input")
             : new(ChatRole.User, [new DataContent(new byte[] { 1, 2 }, "audio/wav")]));
 
+        if (!wrongCallId)
+        {
+            await Assert.ThrowsAsync<UnsupportedAttachmentException>(() =>
+                fixture.Client.GetResponseAsync(history, options).WaitAsync(TimeSpan.FromSeconds(15)));
+            Assert.Empty(fixture.Files("steer-*.json"));
+            Assert.Equal(pid, Assert.Single(fixture.ChatPids));
+            return;
+        }
+
         var resumed = await fixture.Client.GetResponseAsync(history, options).WaitAsync(TimeSpan.FromSeconds(15));
 
         Assert.Equal(ChatFinishReason.Stop, resumed.FinishReason);
@@ -147,7 +156,7 @@ public sealed class BackendToolGuidanceTests
         var capture = Assert.Single(fixture.Files("capture-*.json"), capture => capture.GetProperty("pid").GetInt32() != pid);
         var payload = capture.GetProperty("input").GetProperty("message").GetProperty("content").GetString();
         Assert.Contains("Conversation history", payload);
-        Assert.Contains(wrongCallId ? "queued input" : "[Audio](", payload);
+        Assert.Contains("queued input", payload);
     }
 
     private static string[] TextBlocks(JsonElement result) =>

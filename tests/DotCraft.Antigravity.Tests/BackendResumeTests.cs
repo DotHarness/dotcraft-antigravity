@@ -30,7 +30,6 @@ public sealed class BackendResumeTests
         await fixture.RestartAsync();
 
         Assert.False(BackendFixture.IsAlive(firstPid));
-        Assert.False(File.Exists(Path.Combine(work, ".agents", "mcp_config.json")));
         Assert.False(File.Exists(Path.Combine(home, ".gemini", "antigravity-cli", "antigravity-oauth-token")));
         var nativeSession = Path.Combine(home, ".gemini", "antigravity-cli", "fake-native-session");
         if (failure == "missing")
@@ -58,6 +57,73 @@ public sealed class BackendResumeTests
             Assert.Null(next.GetProperty("resume").GetString());
             Assert.Contains("Conversation history", Input(next));
         }
+    }
+
+    [Theory]
+    [InlineData("exit-early", false)]
+    [InlineData("exit-after-accept", true)]
+    public async Task FailureAfterDispatchDoesNotReplayAndResumesOnlyAtAnAcceptedBoundary(string interrupted, bool accepted)
+    {
+        await using var fixture = new BackendFixture();
+        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        var history = new List<ChatMessage> { new(ChatRole.User, "Hello.") };
+        ChatResponse first;
+        using (BackendFixture.Conversation(turn: "first"))
+            first = await fixture.Client.GetResponseAsync(history, cancellationToken: deadline.Token);
+
+        await fixture.RestartAsync();
+        history.AddRange(first.Messages);
+        history.Add(new(ChatRole.User, interrupted));
+
+        using (BackendFixture.Conversation(turn: "interrupted"))
+            await Assert.ThrowsAsync<InvalidOperationException>(() =>
+                fixture.Client.GetResponseAsync(history, cancellationToken: deadline.Token));
+
+        var prompts = fixture.Files("prompt-*.json");
+        Assert.Equal(2, prompts.Length);
+        Assert.Single(prompts, capture => Input(capture) == interrupted);
+        var checkpoints = Directory.GetFiles(fixture.Root, AntigravitySessions.CheckpointFile, SearchOption.AllDirectories);
+        if (!accepted)
+        {
+            Assert.Empty(checkpoints);
+            return;
+        }
+
+        Assert.Single(checkpoints);
+        const string followUp = "Continue with the next step.";
+        history.Add(new(ChatRole.User, followUp));
+        using var nextTurn = BackendFixture.Conversation(turn: "next");
+        var next = await fixture.Client.GetResponseAsync(history, cancellationToken: deadline.Token);
+        Assert.Equal(first.ResponseId, next.ResponseId);
+        var captured = Assert.Single(fixture.Files("prompt-*.json"), capture => Input(capture) == followUp);
+        Assert.Equal(first.ResponseId, captured.GetProperty("resume").GetString());
+    }
+
+    [Fact]
+    public async Task TransportFailureBeforeResumeConfirmationRetainsTheCheckpointWithoutSendingAPrompt()
+    {
+        await using var fixture = new BackendFixture();
+        using var scope = BackendFixture.Conversation();
+        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        var history = new List<ChatMessage> { new(ChatRole.User, "Hello.") };
+        var first = await fixture.Client.GetResponseAsync(history, cancellationToken: deadline.Token);
+        await fixture.RestartAsync();
+
+        history.AddRange(first.Messages);
+        history.Add(new(ChatRole.User, "Continue."));
+        var marker = Path.Combine(fixture.Root, "fake-resume-exit");
+        await File.WriteAllTextAsync(marker, "", deadline.Token);
+        await Assert.ThrowsAsync<InvalidOperationException>(() =>
+            fixture.Client.GetResponseAsync(history, cancellationToken: deadline.Token));
+
+        Assert.Single(fixture.Files("prompt-*.json"));
+        Assert.Equal(first.ResponseId, Assert.Single(fixture.Files("session-*.json"),
+            session => session.GetProperty("resume").ValueKind == JsonValueKind.String).GetProperty("resume").GetString());
+        File.Delete(marker);
+
+        var next = await fixture.Client.GetResponseAsync(history, cancellationToken: deadline.Token);
+        Assert.Equal(first.ResponseId, next.ResponseId);
+        Assert.Single(fixture.Files("prompt-*.json"), capture => Input(capture) == "Continue.");
     }
 
     [Theory]
@@ -282,10 +348,8 @@ public sealed class BackendResumeTests
         {
             Assert.Equal(2, fixture.Files("call-*.json").Length);
             Assert.Empty(fixture.Files("mcp-results-*.json"));
-            var handoff = Path.Combine(capture.GetProperty("cwd").GetString()!, AntigravityHandoff.FileName);
-            var evidence = await File.ReadAllTextAsync(handoff, deadline.Token);
-            Assert.Contains(earlierEvidence, evidence);
-            Assert.Contains(interruptedEvidence, evidence);
+            Assert.Matches(@"\b[a-f0-9]{32}\b", input);
+            Assert.DoesNotContain(earlierEvidence, input);
             Assert.DoesNotContain(interruptedEvidence, input);
         }
     }

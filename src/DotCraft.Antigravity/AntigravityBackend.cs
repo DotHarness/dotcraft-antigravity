@@ -1,4 +1,5 @@
 using System.Runtime.CompilerServices;
+using System.Runtime.ExceptionServices;
 using DotCraft.Agents;
 using DotCraft.Configuration;
 using DotCraft.Contributions;
@@ -121,173 +122,149 @@ internal sealed class AntigravityBackend : IModelBackendSource, IModelBackend, I
         using var linked = CancellationTokenSource.CreateLinkedTokenSource(ct, Stopping);
         var token = linked.Token;
 
-        for (var attempt = 0; attempt < 2; attempt++)
+        AntigravityRun run;
+        await _gate.WaitAsync(token);
+        try
         {
-            AntigravityRun run;
-            bool resumedFromShelf;
-            await _gate.WaitAsync(token);
-            try
+            _runs.TryGetValue(key, out var prior);
+            if (prior?.IsBusy == true)
+                throw new InvalidOperationException("Antigravity.ConcurrentSampling: This conversation already has an active sampling request.");
+
+            if (prior?.Failure is { } failure)
             {
-                _runs.TryGetValue(key, out var prior);
-                if (prior?.IsBusy == true)
-                    throw new InvalidOperationException("Antigravity.ConcurrentSampling: This conversation already has an active sampling request.");
+                _runs.Remove(key);
+                InvalidateAuthenticationIfNeeded(failure);
+                await RetireAsync(key, prior, prior.GetCheckpoint());
+                if (prior.Identity?.TurnId == identity?.TurnId)
+                    ExceptionDispatchInfo.Throw(failure);
+                prior = null;
+            }
+            else if (prior is { IsOpen: false } && prior.GetCheckpoint() is { } checkpoint)
+            {
+                _runs.Remove(key);
+                await RetireAsync(key, prior, checkpoint);
+                prior = null;
+            }
 
-                var resumed = false;
-                (string Text, List<string> MediaPaths, string? HandoffPath)? prepared = null;
-                resumedFromShelf = false;
-                if (prior is { AwaitingTools: true } && prior.Identity?.TurnId != identity?.TurnId
-                    && !await StopOrRetireAsync(key, prior))
-                    prior = null;
-                if (prior is not null)
+            var resumed = false;
+            if (prior is { AwaitingTools: true } && prior.Identity?.TurnId != identity?.TurnId
+                && !await StopOrRetireAsync(key, prior))
+                prior = null;
+            if (prior is not null)
+            {
+                AntigravityRun.ResumeOutcome outcome;
+                try
                 {
-                    AntigravityRun.ResumeOutcome outcome;
-                    try
-                    {
-                        outcome = await prior.TryResumeAsync(request, identity, token);
-                    }
-                    catch
-                    {
-                        if (token.IsCancellationRequested && identity?.RequestKind == ProviderRequestKind.Turn)
-                            await StopOrRetireAsync(key, prior);
-                        else
-                        {
-                            _runs.Remove(key);
-                            await RetireAsync(key, prior, prior.GetCheckpoint());
-                        }
-                        throw;
-                    }
-
-                    if (outcome == AntigravityRun.ResumeOutcome.Resumed)
-                    {
-                        resumed = true;
-                    }
+                    outcome = await prior.TryResumeAsync(request, identity, token);
+                }
+                catch (UnsupportedAttachmentException)
+                {
+                    prior.Release(_clock.GetUtcNow());
+                    throw;
+                }
+                catch (Exception ex)
+                {
+                    InvalidateAuthenticationIfNeeded(ex);
+                    if (token.IsCancellationRequested && identity?.RequestKind == ProviderRequestKind.Turn)
+                        await StopOrRetireAsync(key, prior);
                     else
                     {
                         _runs.Remove(key);
-                        if (outcome == AntigravityRun.ResumeOutcome.NeedsConversationRespawn)
-                            prepared = prior.RespawnInput;
-                        await RetireAsync(key, prior, prepared is null ? null : prior.GetCheckpoint());
+                        await RetireAsync(key, prior, prior.GetFailureCheckpoint(ex));
                     }
+                    throw;
                 }
 
-                if (resumed)
+                if (outcome == AntigravityRun.ResumeOutcome.Resumed)
                 {
-                    run = prior!;
+                    resumed = true;
                 }
                 else
                 {
-                    (run, resumedFromShelf) = await StartAsync(key, request, identity, prepared,
-                        allowShelf: attempt == 0 && identity?.RequestKind == ProviderRequestKind.Turn, token);
+                    _runs.Remove(key);
+                    await RetireAsync(key, prior);
+                }
+            }
+
+            if (resumed)
+                run = prior!;
+            else
+                run = await StartAsync(key, request, identity, token);
+        }
+        finally
+        {
+            _gate.Release();
+        }
+
+        var completed = false;
+        var toolBoundary = false;
+        try
+        {
+            await foreach (var update in run.Output.ReadAllAsync(token))
+            {
+                toolBoundary |= update.FinishReason == ChatFinishReason.ToolCalls;
+                yield return update;
+            }
+
+            token.ThrowIfCancellationRequested();
+            completed = true;
+            _limits.ClearOnSuccess();
+        }
+        finally
+        {
+            await _gate.WaitAsync(CancellationToken.None);
+            try
+            {
+                InvalidateAuthenticationIfNeeded(run.Failure);
+                if (token.IsCancellationRequested && identity?.RequestKind == ProviderRequestKind.Turn)
+                    await StopOrRetireAsync(key, run);
+                else if (completed && identity is not null &&
+                    (run.IsWaiting && (run.AwaitingTools || identity.RequestKind == ProviderRequestKind.Turn)
+                        || toolBoundary && run.Failure is not null))
+                {
+                    run.Release(_clock.GetUtcNow());
+                    var idle = _runs.Where(pair => !pair.Value.IsBusy && !pair.Value.AwaitingTools)
+                        .OrderBy(pair => pair.Value.LastUsed).ToArray();
+                    foreach (var (idleKey, idleRun) in idle.Take(Math.Max(0, idle.Length - MaxIdleRuns)))
+                    {
+                        _runs.Remove(idleKey);
+                        await RetireAsync(idleKey, idleRun, idleRun.GetCheckpoint());
+                    }
+                }
+                else
+                {
+                    if (_runs.TryGetValue(key, out var current) && ReferenceEquals(current, run))
+                        _runs.Remove(key);
+                    await RetireAsync(key, run, run.Failure is not null && identity?.RequestKind == ProviderRequestKind.Turn
+                        ? run.GetCheckpoint() : null);
                 }
             }
             finally
             {
                 _gate.Release();
             }
-
-            var completed = false;
-            var yieldedAny = false;
-            var fallbackToCold = false;
-            try
-            {
-                var reader = run.Output;
-                while (true)
-                {
-                    bool hasMore;
-                    try
-                    {
-                        hasMore = await reader.WaitToReadAsync(token);
-                    }
-                    catch (ProviderFailureException ex) when (ex.Failure.Kind == ProviderFailureKind.Unauthorized)
-                    {
-                        if (attempt == 0 && !yieldedAny && AntigravityEnvironment.ResolveRealTokenPath(_configDirectory) is not null)
-                        {
-                            fallbackToCold = true;
-                            break;
-                        }
-                        _authCache.Clear();
-                        throw;
-                    }
-                    catch (Exception ex) when (
-                        resumedFromShelf
-                        && attempt == 0
-                        && !yieldedAny
-                        && ex is not OperationCanceledException
-                        && ex is not ProviderFailureException
-                        && ex is not UnauthorizedToolCompletedException)
-                    {
-                        fallbackToCold = true;
-                        break;
-                    }
-
-                    if (!hasMore) break;
-                    while (reader.TryRead(out var update))
-                    {
-                        yieldedAny = true;
-                        yield return update;
-                    }
-                }
-
-                if (!fallbackToCold)
-                {
-                    token.ThrowIfCancellationRequested();
-                    completed = true;
-                    _limits.ClearOnSuccess();
-                    yield break;
-                }
-            }
-            finally
-            {
-                await _gate.WaitAsync(CancellationToken.None);
-                try
-                {
-                    if (token.IsCancellationRequested && identity?.RequestKind == ProviderRequestKind.Turn)
-                        await StopOrRetireAsync(key, run);
-                    else if (completed && identity is not null && run.IsWaiting &&
-                        (run.AwaitingTools || identity.RequestKind == ProviderRequestKind.Turn))
-                    {
-                        run.Release(_clock.GetUtcNow());
-                        var idle = _runs.Where(pair => !pair.Value.IsBusy && !pair.Value.AwaitingTools)
-                            .OrderBy(pair => pair.Value.LastUsed).ToArray();
-                        foreach (var (idleKey, idleRun) in idle.Take(Math.Max(0, idle.Length - MaxIdleRuns)))
-                        {
-                            _runs.Remove(idleKey);
-                            await RetireAsync(idleKey, idleRun, idleRun.GetCheckpoint());
-                        }
-                    }
-                    else
-                    {
-                        if (_runs.TryGetValue(key, out var current) && ReferenceEquals(current, run))
-                            _runs.Remove(key);
-                        await RetireAsync(key, run);
-                    }
-                }
-                finally
-                {
-                    _gate.Release();
-                }
-            }
         }
     }
 
-    private async Task<(AntigravityRun Run, bool ResumedFromShelf)> StartAsync(
+    private void InvalidateAuthenticationIfNeeded(Exception? error)
+    {
+        if (error is ProviderFailureException { Failure.Kind: ProviderFailureKind.Unauthorized })
+            _authCache.Clear();
+    }
+
+    private async Task<AntigravityRun> StartAsync(
         string key,
         AntigravityRequest request,
         ProviderConversationIdentity? identity,
-        (string Text, List<string> MediaPaths, string? HandoffPath)? prepared,
-        bool allowShelf,
         CancellationToken ct)
     {
-        if (allowShelf && await _sessions.TakeAsync(BuildSessionKey(key)) is { } saved)
+        if (identity?.RequestKind == ProviderRequestKind.Turn && await _sessions.TakeAsync(BuildSessionKey(key)) is { } saved)
         {
             var (directory, checkpoint) = saved;
             var attached = false;
             try
             {
-                var media = checkpoint.MediaFiles.Select(file => Path.Combine(directory.Path, "media", file)).ToArray();
-                var handoff = checkpoint.HasHandoffFile ? Path.Combine(directory.Path, AntigravityHandoff.RelativePath) : null;
-                if (media.All(File.Exists) && (handoff is null || File.Exists(handoff))
-                    && (prepared ?? await request.BuildResumeInputAsync(checkpoint, directory, ct)) is { } input)
+                if (await request.BuildResumeInputAsync(checkpoint, directory, ct) is { } input)
                 {
                     var resumedRun = new AntigravityRun(
                         _settings,
@@ -299,17 +276,14 @@ internal sealed class AntigravityBackend : IModelBackendSource, IModelBackend, I
                         _clock,
                         existingDirectory: directory,
                         resumeConversationId: checkpoint.ConversationId,
-                        existingMediaPaths: media,
-                        existingHandoffPath: input.HandoffPath ?? handoff,
                         configDirectory: _configDirectory,
                         toolBatchWindow: _toolBatchWindow);
 
                     attached = true;
-                    var launched = await LaunchAsync(key, resumedRun, input.Text, input.MediaPaths, ct, checkpoint);
-                    if (launched is not null)
-                        return (launched, true);
+                    return await LaunchAsync(key, resumedRun, input, ct, checkpoint);
                 }
             }
+            catch (AntigravityResumeUnavailableException) { }
             finally
             {
                 if (!attached)
@@ -328,35 +302,31 @@ internal sealed class AntigravityBackend : IModelBackendSource, IModelBackend, I
             configDirectory: _configDirectory,
             toolBatchWindow: _toolBatchWindow);
 
-        var cold = await LaunchAsync(key, coldRun, initialText: null, initialMediaPaths: null, ct)
-            ?? throw new IOException("Antigravity.StartFailed: The Antigravity CLI ended before accepting the request.");
-        return (cold, false);
+        return await LaunchAsync(key, coldRun, input: null, ct);
     }
 
-    private async Task<AntigravityRun?> LaunchAsync(
+    private async Task<AntigravityRun> LaunchAsync(
         string key,
         AntigravityRun run,
-        string? initialText,
-        IEnumerable<string>? initialMediaPaths,
+        AIContent[]? input,
         CancellationToken ct,
         AntigravityCheckpoint? priorCheckpoint = null)
     {
         _runs.Add(key, run);
         try
         {
-            if (await run.StartAsync(initialText, initialMediaPaths, ct))
-                return run;
+            await run.StartAsync(input, ct);
+            return run;
         }
-        catch
+        catch (Exception ex)
         {
             _runs.Remove(key);
-            await RetireAsync(key, run, priorCheckpoint);
+            InvalidateAuthenticationIfNeeded(ex);
+            var checkpoint = run.HasDispatchedPrompt ? run.GetFailureCheckpoint(ex)
+                : AntigravityRun.CanResumeAfter(ex) ? priorCheckpoint : null;
+            await RetireAsync(key, run, checkpoint);
             throw;
         }
-
-        _runs.Remove(key);
-        await RetireAsync(key, run);
-        return null;
     }
 
     public async Task OnTurnEndedAsync(TurnLifecycleContext context, CancellationToken cancellationToken = default)

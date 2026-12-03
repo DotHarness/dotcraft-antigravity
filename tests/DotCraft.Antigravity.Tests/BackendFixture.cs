@@ -15,7 +15,7 @@ internal sealed class BackendFixture : IAsyncDisposable
     public IChatClient Client { get; private set; } = null!;
     public EffectiveModelRuntime Runtime { get; private set; } = new("ag", "gemini-4-neon", "antigravity", "Antigravity", "", "", 30, null, new());
 
-    private AntigravitySettings _settings;
+    private readonly AntigravitySettings _settings;
     private readonly TimeProvider? _clock;
     private CancellationTokenSource _stopping = null!;
     private Task _supervisor = null!;
@@ -84,11 +84,9 @@ internal sealed class BackendFixture : IAsyncDisposable
         }
     }
 
-    public async Task RestartAsync(AntigravitySettings? settings = null)
+    public async Task RestartAsync()
     {
         await StopAsync();
-        if (settings is not null)
-            _settings = settings with { ExecutablePath = Executable };
         Runtime = Runtime with { BackendGeneration = Guid.NewGuid().ToString("N") };
         Start();
     }

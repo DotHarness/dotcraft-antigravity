@@ -9,16 +9,11 @@ internal sealed record AntigravityCheckpoint(
     string Fingerprint,
     int HistoryCount,
     string HistoryHash,
-    string[] MediaFiles,
-    bool HasHandoffFile = false,
     int? SubmittedMessageCount = null)
 {
     public static AntigravityCheckpoint Capture(
-        string conversationId, string fingerprint, JsonArray history, IEnumerable<string> readPaths, string? handoffPath,
-        int? submittedMessageCount = null) =>
-        new(conversationId, AntigravityRequest.Hash(fingerprint), history.Count, AntigravityRequest.HistoryHash(history),
-            readPaths.Where(path => path != handoffPath).Select(Path.GetFileName).OfType<string>().ToArray(),
-            handoffPath is not null, submittedMessageCount);
+        string conversationId, string fingerprint, JsonArray history, int? submittedMessageCount = null) =>
+        new(conversationId, AntigravityRequest.Hash(fingerprint), history.Count, AntigravityRequest.HistoryHash(history), submittedMessageCount);
 }
 
 internal sealed class AntigravitySessions(string root, TimeProvider clock)
@@ -38,9 +33,6 @@ internal sealed class AntigravitySessions(string root, TimeProvider clock)
         try
         {
             AntigravityEnvironment.RemoveIsolatedTokens(directory.Path);
-            var mcpConfig = Path.Combine(directory.Path, "work", ".agents", "mcp_config.json");
-            if (File.Exists(mcpConfig))
-                File.Delete(mcpConfig);
             var saved = new SavedAntigravitySession(key, clock.GetUtcNow(), checkpoint);
             var json = JsonSerializer.Serialize(saved, AntigravitySessionJson.Default.SavedAntigravitySession);
             await directory.WriteAtomicAsync(CheckpointFile, json, CancellationToken.None);
@@ -120,8 +112,7 @@ internal sealed class AntigravitySessions(string root, TimeProvider clock)
             var saved = JsonSerializer.Deserialize(File.ReadAllText(Path.Combine(path, CheckpointFile)),
                 AntigravitySessionJson.Default.SavedAntigravitySession);
             if (saved is not { Key.Length: > 0, Checkpoint: { ConversationId.Length: > 0, HistoryCount: > 0,
-                    Fingerprint.Length: 64, HistoryHash.Length: 64, MediaFiles: not null } checkpoint }
-                || checkpoint.MediaFiles.Any(file => string.IsNullOrWhiteSpace(file) || file is "." or ".." || file != Path.GetFileName(file)))
+                    Fingerprint.Length: 64, HistoryHash.Length: 64 } })
                 return null;
             return saved;
         }

@@ -1,8 +1,12 @@
 using System.Text.Json;
 using DotCraft.Configuration;
+using DotHarness.Acp.Rpc;
 using DotHarness.Acp.V1;
+using Microsoft.Extensions.AI;
 
 namespace DotCraft.Antigravity;
+
+internal sealed class AntigravityResumeUnavailableException(string message) : IOException(message);
 
 internal sealed class AntigravityAcpSession(AcpV1Client client)
 {
@@ -10,11 +14,11 @@ internal sealed class AntigravityAcpSession(AcpV1Client client)
         typeof(AntigravityAcpSession).Assembly.GetName().Version?.ToString(3) ?? "1.0.0";
 
     private SessionConfigOption[] _config = [];
+    private PromptCapabilities? _promptCapabilities;
 
     public string Id { get; private set; } = "";
     public string? ModelId { get; private set; }
     public bool IsOpen => Id.Length > 0 && !client.Connection.Completion.IsCompleted;
-    public bool SupportsImagePrompt { get; private set; }
 
     public async Task OpenAsync(string workingDirectory, McpServer[] servers, string? resumeId, CancellationToken ct)
     {
@@ -25,30 +29,39 @@ internal sealed class AntigravityAcpSession(AcpV1Client client)
             ClientInfo = new Implementation { Name = "dotcraft", Version = ClientVersion }
         }, ct);
         var capabilities = init.AgentCapabilities.GetValueOrDefault();
-        SupportsImagePrompt = capabilities?.PromptCapabilities.GetValueOrDefault()?.Image.GetValueOrDefault() == true;
+        _promptCapabilities = capabilities?.PromptCapabilities.GetValueOrDefault();
         if (servers.Length > 0 && capabilities?.McpCapabilities.GetValueOrDefault()?.Http.GetValueOrDefault() != true)
             throw new InvalidDataException("Antigravity.AcpCapabilities: The CLI does not support the required ACP capabilities.");
 
-        // ACP resume does not restore the relay from the working directory's MCP configuration.
         if (resumeId is not null)
         {
             if (capabilities?.SessionCapabilities.GetValueOrDefault()?.Resume.GetValueOrDefault() is null)
-                throw new InvalidDataException("Antigravity.AcpResumeUnsupported: The CLI does not support ACP resume.");
+                throw new AntigravityResumeUnavailableException("Antigravity.AcpResumeUnsupported: The CLI does not support ACP resume.");
 
-            var resumed = await client.Agent.SessionResumeAsync(new ResumeSessionRequest
+            ResumeSessionResponse resumed;
+            try
             {
-                SessionId = resumeId,
-                Cwd = workingDirectory,
-                McpServers = servers
-            }, ct);
+                resumed = await client.Agent.SessionResumeAsync(new ResumeSessionRequest
+                {
+                    SessionId = resumeId,
+                    Cwd = workingDirectory,
+                    McpServers = servers
+                }, ct);
+            }
+            catch (AcpRpcException ex) when (ex.Code is -32002 or -32601)
+            {
+                throw new AntigravityResumeUnavailableException(ex.Code == -32002
+                    ? "Antigravity.SessionNotFound: The CLI cannot find the conversation to resume."
+                    : "Antigravity.AcpResumeUnsupported: The CLI does not support ACP resume.");
+            }
             var returnedId = resumed.ExtensionData is not null
                 && resumed.ExtensionData.TryGetValue("sessionId", out var sid)
                 && sid.ValueKind == JsonValueKind.String
                 ? sid.GetString()
                 : null;
             if (returnedId is not null && returnedId != resumeId)
-                throw new InvalidDataException("Antigravity.ResumeMismatch: The CLI opened a different conversation.");
-            Id = returnedId ?? resumeId;
+                throw new AntigravityResumeUnavailableException("Antigravity.ResumeMismatch: The CLI opened a different conversation.");
+            Id = resumeId;
             _config = resumed.ConfigOptions.GetValueOrDefault() ?? [];
         }
         else
@@ -113,7 +126,8 @@ internal sealed class AntigravityAcpSession(AcpV1Client client)
     public Task CancelAsync(CancellationToken ct) =>
         client.Agent.SessionCancelAsync(new CancelNotification { SessionId = Id }, ct);
 
-    public static ContentBlock[] TextPrompt(string text) => [ContentBlock.FromText(text)];
+    public ContentBlock[] EncodePrompt(IReadOnlyList<AIContent> parts) =>
+        AntigravityPromptContent.Encode(parts, _promptCapabilities);
 
     public static McpServer[] McpServers(AntigravityMcpServer? mcp) =>
         mcp is null ? [] :

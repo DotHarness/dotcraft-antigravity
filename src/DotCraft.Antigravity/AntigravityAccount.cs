@@ -119,7 +119,7 @@ internal sealed partial class AntigravityAccount(
         {
             await using var dir = new PrivateDirectory(root, "probe-");
             var (isolatedHome, _) = await AntigravityEnvironment.PrepareIsolatedHomeAsync(
-                dir, settings.AllowAiCredits, null, timeout.Token, configDirectory);
+                dir, settings.AllowAiCredits, timeout.Token, configDirectory);
             var env = AntigravityEnvironment.BuildChildEnvironment(isolatedHome, explicitConfigDir: configDirectory);
             await using var process = new AntigravityProcess(executable, dir.EnsureSubdirectory("work"), ["models"], env);
             var (exitCode, stdout, stderr) = await process.ReadToExitAsync(timeout.Token);

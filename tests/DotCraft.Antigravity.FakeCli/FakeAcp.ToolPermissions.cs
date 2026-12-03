@@ -7,6 +7,14 @@ internal sealed partial class FakeAcp
 
     private async Task RunDeniedToolAsync(Prompt prompt, string scenario, string? feedback, string fixtureRoot)
     {
+        if (scenario.StartsWith("native-tool-permission-", StringComparison.Ordinal))
+        {
+            await ReportPermissionSequenceAsync(prompt, scenario);
+            Text("permission fixture completed");
+            Finish(prompt, "end_turn", Usage(40, 5, 0));
+            return;
+        }
+
         var foreign = scenario.Contains("foreign-mcp", StringComparison.Ordinal);
         var wrapped = scenario.Contains("foreign-mcp-wrapped", StringComparison.Ordinal);
         var name = wrapped ? "call_mcp_tool" : foreign ? "mcp_other_probe"
@@ -43,11 +51,7 @@ internal sealed partial class FakeAcp
         var kind = name == "read_file" ? "read" : foreign ? "other" : "execute";
         var title = $"Run {name}";
 
-        if (scenario.Contains("reused-id-completed", StringComparison.Ordinal))
-        {
-            Update(new { sessionUpdate = "tool_call_update", toolCallId = "media-read", name = "read_file", status = "completed" });
-        }
-        else if (scenario.Contains("-completed", StringComparison.Ordinal)
+        if (scenario.Contains("-completed", StringComparison.Ordinal)
             && !scenario.Contains("denied-completed", StringComparison.Ordinal))
         {
             Update(new { sessionUpdate = "tool_call", toolCallId, title, name, status = "completed", kind, rawInput });
@@ -88,36 +92,52 @@ internal sealed partial class FakeAcp
         Finish(prompt, "end_turn", Usage(40, 5, 0));
     }
 
-    private async Task ReportMediaReadAsync(Prompt prompt, string scenario, string path, string fixtureRoot)
+    private async Task ReportPermissionSequenceAsync(Prompt prompt, string scenario)
     {
-        const string toolCallId = "media-read";
-        const string name = "read_file";
-        const string kind = "read";
-        var title = $"File {Path.GetFileName(path)}";
-        var rawInput = new { Path = path };
-        var idOnly = scenario.Contains("media-read-id-only", StringComparison.Ordinal);
-        var withName = scenario.Contains("media-read-with-name", StringComparison.Ordinal);
-        var changedArgs = scenario.Contains("media-read-changed-args", StringComparison.Ordinal);
-        if (!idOnly && !withName && !changedArgs)
+        const string toolCallId = "fixture-acp-call";
+        const string name = "call_mcp_tool";
+        const string kind = "other";
+        const string title = "Run call_mcp_tool";
+        if (scenario.EndsWith("-incomplete", StringComparison.Ordinal))
+        {
+            Update(new { sessionUpdate = "tool_call_update", toolCallId, name, status = "completed" });
+            return;
+        }
+
+        var rawInput = new { ServerName = "dotcraft", ToolName = _tools[0].Name };
+        if (scenario.EndsWith("-reuse-allowed", StringComparison.Ordinal))
         {
             Update(new { sessionUpdate = "tool_call", toolCallId, title, name, kind, status = "completed", rawInput });
             return;
         }
+        if (scenario.EndsWith("-reuse-denied", StringComparison.Ordinal))
+        {
+            var foreign = rawInput with { ServerName = "other" };
+            Update(new { sessionUpdate = "tool_call", toolCallId, title, name, kind, status = "pending", rawInput = foreign });
+            if (await RequestToolPermissionAsync(prompt, toolCallId, title, name, kind, foreign, idOnly: true) != "deny")
+                throw new InvalidOperationException("A foreign tool was not rejected.");
+            Update(new { sessionUpdate = "tool_call_update", toolCallId, status = "failed" });
+            return;
+        }
 
         Update(new { sessionUpdate = "tool_call", toolCallId, title, name, kind, status = "pending", rawInput });
-        if (await RequestToolPermissionAsync(prompt, toolCallId, title, name, kind, rawInput) != "once")
-            throw new InvalidOperationException("The private fixture file was denied permission.");
+        Update(new { sessionUpdate = "tool_call", toolCallId = "unrelated-acp-call", title = "Run read_file",
+            name = "read_file", kind = "read", status = "pending" });
+        if (await RequestToolPermissionAsync(prompt, toolCallId, title, name, kind, rawInput, idOnly: true) != "once")
+            throw new InvalidOperationException("The ID-only permission request lost the tool details.");
 
-        object completion = changedArgs
-            ? new { sessionUpdate = "tool_call_update", toolCallId, name, status = "completed",
-                args = new { Path = Path.Combine(fixtureRoot, "unauthorized.txt") } }
-            : withName
-                ? new { sessionUpdate = "tool_call_update", toolCallId, name, status = "completed" }
+        object completion = scenario.EndsWith("-changed", StringComparison.Ordinal)
+            ? new { sessionUpdate = "tool_call_update", toolCallId, status = "completed",
+                args = rawInput with { ServerName = "other" } }
+            : scenario.EndsWith("-null", StringComparison.Ordinal)
+                ? new { sessionUpdate = "tool_call_update", toolCallId, status = "completed",
+                    name = (string?)null, rawInput = (object?)null }
                 : new { sessionUpdate = "tool_call_update", toolCallId, status = "completed" };
         Update(completion);
     }
 
-    private async Task<string?> RequestToolPermissionAsync(Prompt prompt, string toolCallId, string title, string name, string kind, object rawInput)
+    private async Task<string?> RequestToolPermissionAsync(
+        Prompt prompt, string toolCallId, string title, string name, string kind, object rawInput, bool idOnly = false)
     {
         var permissionId = $"permission-{toolCallId}";
         var permission = new TaskCompletionSource<string?>(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -126,7 +146,7 @@ internal sealed partial class FakeAcp
             @params = new
             {
                 sessionId = _conversation,
-                toolCall = new { toolCallId, title, name, status = "pending", kind, rawInput },
+                toolCall = idOnly ? (object)new { toolCallId } : new { toolCallId, title, name, status = "pending", kind, rawInput },
                 options = new[]
                 {
                     new { optionId = "once", name = "Allow once", kind = "allow_once" },

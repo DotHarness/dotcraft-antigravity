@@ -2,7 +2,6 @@ using System.Collections.Concurrent;
 using System.IO.Pipes;
 using System.Text.Json;
 using System.Text.Json.Nodes;
-using System.Text.RegularExpressions;
 using ModelContextProtocol.Client;
 using ModelContextProtocol.Protocol;
 
@@ -120,6 +119,11 @@ internal sealed partial class FakeAcp(string[] args, string root, string cwd)
         var sources = input["mcpServers"]?.AsArray();
         _serverCount = sources?.Count ?? 0;
         Save($"session-{_pid}.json", new { pid = _pid, resume = _resume, cwd, mcpServerCount = _serverCount });
+        if (_resume is not null && File.Exists(Path.Combine(root, "fake-resume-exit")))
+        {
+            Environment.Exit(0);
+            return;
+        }
         if (_resume is not null && (!File.Exists(nativeSession) || File.ReadAllText(nativeSession) != _resume))
         {
             Error(id, -32002, "trajectory not found");
@@ -153,6 +157,15 @@ internal sealed partial class FakeAcp(string[] args, string root, string cwd)
             Reply(id, new { sessionId = _conversation, configOptions = ConfigOptions() });
         else
             Reply(id, new { configOptions = ConfigOptions() });
+    }
+
+    private async Task BarrierAsync(Prompt prompt)
+    {
+        const string replyId = "echo-barrier";
+        var reply = new TaskCompletionSource<string?>(TaskCreationOptions.RunContinuationsAsynchronously);
+        _permissions[replyId] = reply;
+        Emit(new { jsonrpc = "2.0", id = replyId, method = "fixture/barrier" });
+        await reply.Task.WaitAsync(prompt.Stop.Token);
     }
 
     private object[] ConfigOptions()
@@ -207,7 +220,6 @@ internal sealed partial class FakeAcp(string[] args, string root, string cwd)
 
             var number = ++_promptCount;
             var settingsPath = Path.Combine(GeminiDir, "settings.json");
-            var rulesPath = Path.Combine(cwd, "AGENTS.md");
             var agentPath = Path.Combine(cwd, ".agents", "agents", "dotcraft-relay", "agent.md");
             var capture = new
             {
@@ -215,7 +227,6 @@ internal sealed partial class FakeAcp(string[] args, string root, string cwd)
                 model = _model, effort = _model.StartsWith("claude", StringComparison.Ordinal) ? null : _effort,
                 mcpServerCount = _serverCount,
                 settings = File.Exists(settingsPath) ? JsonNode.Parse(File.ReadAllText(settingsPath)) : new JsonObject(),
-                rulesMarkdown = File.Exists(rulesPath) ? File.ReadAllText(rulesPath) : null,
                 agentMarkdown = File.Exists(agentPath) ? File.ReadAllText(agentPath) : null,
                 input = new { message = new { content = text }, blocks },
                 disableAutoUpdate = Environment.GetEnvironmentVariable("AGY_CLI_DISABLE_AUTO_UPDATE"),
@@ -233,8 +244,13 @@ internal sealed partial class FakeAcp(string[] args, string root, string cwd)
     {
         try
         {
-            if (text.Contains("exit-early", StringComparison.Ordinal))
+            if (text.Contains("exit-early", StringComparison.Ordinal) || text == "exit-after-accept")
             {
+                if (text == "exit-after-accept")
+                {
+                    Update(new { sessionUpdate = "user_message_chunk", content = new { type = "text", text } });
+                    await BarrierAsync(prompt);
+                }
                 Environment.Exit(0);
                 return;
             }
@@ -285,12 +301,7 @@ internal sealed partial class FakeAcp(string[] args, string root, string cwd)
             if (text.StartsWith(echo, StringComparison.Ordinal))
             {
                 Update(new { sessionUpdate = "user_message_chunk", content = new { type = "text", text } });
-                var replyId = "echo-barrier";
-                var reply = new TaskCompletionSource<string?>(TaskCreationOptions.RunContinuationsAsynchronously);
-                _permissions[replyId] = reply;
-                // The host processes the echo before replying to this request.
-                Emit(new { jsonrpc = "2.0", id = replyId, method = "fixture/barrier" });
-                await reply.Task.WaitAsync(prompt.Stop.Token);
+                await BarrierAsync(prompt);
                 using var pipe = new NamedPipeClientStream(".", text[echo.Length..], PipeDirection.Out, PipeOptions.Asynchronous);
                 await pipe.ConnectAsync(prompt.Stop.Token);
                 await Task.Delay(Timeout.InfiniteTimeSpan, prompt.Stop.Token);
@@ -314,13 +325,14 @@ internal sealed partial class FakeAcp(string[] args, string root, string cwd)
             {
                 var image = blocks.FirstOrDefault(b => b?["type"]?.ToString() == "image");
                 var size = image?["data"] is { } data ? Convert.FromBase64String(data.ToString()).Length : -1;
-                if (size < 0 && Regex.Match(text, @"\[Image\]\(([^)]+)\)") is { Success: true } match)
-                {
-                    var path = match.Groups[1].Value;
-                    await ReportMediaReadAsync(prompt, text, path, root);
-                    if (File.Exists(path)) size = (int)new FileInfo(path).Length;
-                }
                 message = $"saw-image:{size}";
+            }
+            else if (text.StartsWith("read-handoff ", StringComparison.Ordinal))
+            {
+                var result = await _mcp!.CallToolAsync("antigravity_read_handoff",
+                    new Dictionary<string, object?> { ["entryId"] = text["read-handoff ".Length..] },
+                    cancellationToken: prompt.Stop.Token);
+                message = result.Content.OfType<TextContentBlock>().Single().Text;
             }
             else if (text.Contains("parallel", StringComparison.Ordinal) && !text.Contains("\"Result\"", StringComparison.Ordinal) && _tools.Count >= 2)
             {

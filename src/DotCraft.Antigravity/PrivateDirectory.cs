@@ -72,16 +72,15 @@ internal sealed class PrivateDirectory : IAsyncDisposable
         return full;
     }
 
-    public async Task<string> WriteAsync(string relativePath, string contents, CancellationToken ct)
+    public async Task WriteAsync(string relativePath, string contents, CancellationToken ct)
     {
         var full = System.IO.Path.Combine(Path, relativePath);
         Directory.CreateDirectory(System.IO.Path.GetDirectoryName(full)!);
         await File.WriteAllTextAsync(full, contents, Utf8NoBom, ct);
         ApplyPrivateFileMode(full);
-        return full;
     }
 
-    public async Task<string> WriteAtomicAsync(string relativePath, string contents, CancellationToken ct)
+    public async Task WriteAtomicAsync(string relativePath, string contents, CancellationToken ct)
     {
         var full = System.IO.Path.Combine(Path, relativePath);
         Directory.CreateDirectory(System.IO.Path.GetDirectoryName(full)!);
@@ -89,16 +88,6 @@ internal sealed class PrivateDirectory : IAsyncDisposable
         await File.WriteAllTextAsync(temp, contents, Utf8NoBom, ct);
         ApplyPrivateFileMode(temp);
         File.Move(temp, full, overwrite: true);
-        return full;
-    }
-
-    public async Task<string> WriteBytesAsync(string relativePath, ReadOnlyMemory<byte> bytes, CancellationToken ct)
-    {
-        var full = System.IO.Path.Combine(Path, relativePath);
-        Directory.CreateDirectory(System.IO.Path.GetDirectoryName(full)!);
-        await File.WriteAllBytesAsync(full, bytes.ToArray(), ct);
-        ApplyPrivateFileMode(full);
-        return full;
     }
 
     public static void SweepStale(string root, string prefix = "run-")

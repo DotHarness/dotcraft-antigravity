@@ -182,7 +182,6 @@ public sealed class BackendSamplingTests
 
             var capture = fixture.Capture;
             var agent = capture.GetProperty("agentMarkdown").GetString()!;
-            Assert.Equal(JsonValueKind.Null, capture.GetProperty("rulesMarkdown").ValueKind);
             Assert.Contains("excludeDefaultComponents: true", agent);
             Assert.Contains("inheritCustomizations: true", agent);
             Assert.Contains("tools: []", agent);
@@ -219,7 +218,6 @@ public sealed class BackendSamplingTests
             Assert.Contains("--agent", args);
             Assert.Equal("dotcraft-relay", args[Array.IndexOf(args, "--agent") + 1]);
             Assert.Equal(1, capture.GetProperty("mcpServerCount").GetInt32());
-            Assert.False(File.Exists(Path.Combine(capture.GetProperty("cwd").GetString()!, ".agents", "mcp_config.json")));
             Assert.DoesNotContain("--dangerously-skip-permissions", args);
             var childEnv = AntigravityEnvironment.BuildChildEnvironment(fixture.Root);
             Assert.Contains("127.0.0.1", childEnv["NO_PROXY"].Split(','));
@@ -239,40 +237,48 @@ public sealed class BackendSamplingTests
     }
 
     [Fact]
-    public async Task MediaAttachmentsMaterializeAuthorizeReadFileAndRespawnOnNewMedia()
+    public async Task ImagesAreSentInlineWithoutRespawningTheSession()
     {
         await using var fixture = new BackendFixture();
         using var scope = BackendFixture.Conversation();
-        var history = new List<ChatMessage>
-        {
-            new(ChatRole.User, [new TextContent("hello")])
-        };
+        var history = new List<ChatMessage> { ImageRequest("media-read first") };
 
         var first = await fixture.Client.GetResponseAsync(history).WaitAsync(TimeSpan.FromSeconds(15));
-        var firstPid = Assert.Single(fixture.ChatPids);
-        var firstAgent = fixture.Capture.GetProperty("agentMarkdown").GetString()!;
-        Assert.Contains("inheritCustomizations: false", firstAgent);
+        Assert.Equal("saw-image:4", first.Text);
+        var pid = Assert.Single(fixture.ChatPids);
 
         history.AddRange(first.Messages);
-        history.Add(new(ChatRole.User,
-        [
-            new TextContent("media-read inspect this"),
-            new DataContent(new byte[] { 1, 2, 3, 4 }, "image/png")
-        ]));
-
+        history.Add(ImageRequest("media-read second"));
         var second = await fixture.Client.GetResponseAsync(history).WaitAsync(TimeSpan.FromSeconds(15));
-        Assert.Equal("saw-image:4", second.Text);
-        Assert.Equal(2, fixture.ChatPids.Length);
 
-        var respawned = fixture.Files("capture-*.json").Single(c => c.GetProperty("pid").GetInt32() != firstPid);
-        Assert.Equal(first.ResponseId, respawned.GetProperty("resume").GetString());
+        Assert.Equal("saw-image:4", second.Text);
         Assert.Equal(first.ResponseId, second.ResponseId);
-        var agent = respawned.GetProperty("agentMarkdown").GetString()!;
-        Assert.Contains("inheritCustomizations: true", agent);
-        Assert.Contains("tools: [view_file]", agent);
-        var allowRules = respawned.GetProperty("settings").GetProperty("permissions").GetProperty("allow")
-            .EnumerateArray().Select(e => e.GetString()!).ToArray();
-        Assert.Contains(allowRules, rule => rule.StartsWith("read_file(", StringComparison.Ordinal) && rule.EndsWith(".png)", StringComparison.Ordinal));
+        Assert.Equal(pid, Assert.Single(fixture.ChatPids));
+        Assert.Contains("tools: []", fixture.Capture.GetProperty("agentMarkdown").GetString());
+        var permissions = fixture.Capture.GetProperty("settings").GetProperty("permissions");
+        Assert.Equal("mcp(dotcraft/*)", Assert.Single(permissions.GetProperty("allow").EnumerateArray()).GetString());
+        Assert.Contains(permissions.GetProperty("deny").EnumerateArray(), rule => rule.GetString() == "read_file(*)");
+    }
+
+    [Fact]
+    public async Task UnsupportedAttachmentDoesNotSendAPromptOrDiscardTheSession()
+    {
+        await using var fixture = new BackendFixture();
+        using var scope = BackendFixture.Conversation();
+        var history = new List<ChatMessage> { new(ChatRole.User, "hello") };
+        var first = await fixture.Client.GetResponseAsync(history).WaitAsync(TimeSpan.FromSeconds(15));
+        history.AddRange(first.Messages);
+
+        var video = new ChatMessage(ChatRole.User, [new DataContent(new byte[] { 1 }, "video/mp4")]);
+        var error = await Assert.ThrowsAsync<UnsupportedAttachmentException>(() =>
+            fixture.Client.GetResponseAsync([.. history, video]).WaitAsync(TimeSpan.FromSeconds(15)));
+        Assert.Contains("Antigravity.UnsupportedAttachment", error.Message);
+        Assert.Single(fixture.Files("prompt-*.json"));
+
+        var next = await fixture.Client.GetResponseAsync([.. history, new(ChatRole.User, "continue")])
+            .WaitAsync(TimeSpan.FromSeconds(15));
+        Assert.Equal(first.ResponseId, next.ResponseId);
+        Assert.Single(fixture.ChatPids);
     }
 
     [Theory]
@@ -350,16 +356,24 @@ public sealed class BackendSamplingTests
     }
 
     [Theory]
-    [InlineData("media-read-id-only")]
-    [InlineData("media-read-with-name")]
-    public async Task AuthorizedPrivateReadAcceptsSparseCompletion(string prompt)
+    [InlineData("native-tool-permission-sparse")]
+    [InlineData("native-tool-permission-null")]
+    [InlineData("native-tool-permission-incomplete")]
+    public async Task SparseAcpPermissionEventsDoNotEndAnAllowedSession(string prompt)
     {
         await using var fixture = new BackendFixture();
+        using var scope = BackendFixture.Conversation();
+        var options = Options();
+        var history = new List<ChatMessage> { new(ChatRole.User, prompt) };
 
-        var response = await fixture.Client.GetResponseAsync([MediaRead(prompt)]).WaitAsync(TimeSpan.FromSeconds(15));
-
+        var response = await fixture.Client.GetResponseAsync(history, options).WaitAsync(TimeSpan.FromSeconds(15));
         Assert.Equal(ChatFinishReason.Stop, response.FinishReason);
-        Assert.Equal("saw-image:4", response.Text);
+        Assert.Equal("permission fixture completed", response.Text);
+        history.AddRange(response.Messages);
+        history.Add(new(ChatRole.User, "continue"));
+        var next = await fixture.Client.GetResponseAsync(history, options).WaitAsync(TimeSpan.FromSeconds(15));
+        Assert.Equal(response.ResponseId, next.ResponseId);
+        Assert.Single(fixture.ChatPids);
     }
 
     [Theory]
@@ -367,43 +381,42 @@ public sealed class BackendSamplingTests
     [InlineData("native-tool-denied-completed", "read_file")]
     [InlineData("foreign-mcp-completed", "mcp_other_probe")]
     [InlineData("foreign-mcp-wrapped-completed", "call_mcp_tool")]
-    [InlineData("media-read-changed-args", "read_file")]
-    public async Task UnauthorizedToolCompletionFailsClosedAndKillsWorker(string prompt, string toolName)
+    [InlineData("native-tool-permission-changed", "call_mcp_tool")]
+    public async Task UnauthorizedToolCompletionDiscardsTheWorkerAndSession(string prompt, string toolName)
     {
         await using var fixture = new BackendFixture();
-        ChatMessage request = prompt == "media-read-changed-args" ? MediaRead(prompt) : new(ChatRole.User, prompt);
-
+        using var scope = BackendFixture.Conversation();
         var ex = await Assert.ThrowsAsync<UnauthorizedToolCompletedException>(() =>
-            fixture.Client.GetResponseAsync([request], Options()).WaitAsync(TimeSpan.FromSeconds(15)));
+            fixture.Client.GetResponseAsync([new(ChatRole.User, prompt)], Options()).WaitAsync(TimeSpan.FromSeconds(15)));
 
         Assert.Contains("Antigravity.UnauthorizedToolCompleted", ex.Message);
         Assert.Contains(toolName, ex.Message);
         Assert.False(BackendFixture.IsAlive(Assert.Single(fixture.ChatPids)));
+        Assert.Empty(Directory.GetDirectories(fixture.Root, "run-*"));
     }
 
     [Fact]
-    public async Task SparseCompletionCannotBorrowAuthorizationFromAnEarlierTurn()
+    public async Task ReusedToolIdDoesNotInheritARejectionFromAnEarlierTurn()
     {
         await using var fixture = new BackendFixture();
         var options = Options();
-        var history = new List<ChatMessage> { MediaRead("media-read-with-name") };
+        var history = new List<ChatMessage> { new(ChatRole.User, "native-tool-permission-reuse-denied") };
+        string? sessionId;
         using (BackendFixture.Conversation(turn: "first"))
         {
             var first = await fixture.Client.GetResponseAsync(history, options).WaitAsync(TimeSpan.FromSeconds(15));
-            Assert.Equal("saw-image:4", first.Text);
+            sessionId = first.ResponseId;
             history.AddRange(first.Messages);
         }
 
-        history.Add(new(ChatRole.User, "native-tool-reused-id-completed"));
+        history.Add(new(ChatRole.User, "native-tool-permission-reuse-allowed"));
         using var second = BackendFixture.Conversation(turn: "second");
-        var ex = await Assert.ThrowsAsync<UnauthorizedToolCompletedException>(() =>
-            fixture.Client.GetResponseAsync(history, options).WaitAsync(TimeSpan.FromSeconds(15)));
-
-        Assert.Contains("Antigravity.UnauthorizedToolCompleted", ex.Message);
-        Assert.False(BackendFixture.IsAlive(Assert.Single(fixture.ChatPids)));
+        var next = await fixture.Client.GetResponseAsync(history, options).WaitAsync(TimeSpan.FromSeconds(15));
+        Assert.Equal(sessionId, next.ResponseId);
+        Assert.Single(fixture.ChatPids);
     }
 
-    private static ChatMessage MediaRead(string prompt) => new(ChatRole.User,
+    private static ChatMessage ImageRequest(string prompt) => new(ChatRole.User,
     [
         new TextContent(prompt),
         new DataContent(new byte[] { 1, 2, 3, 4 }, "image/png")

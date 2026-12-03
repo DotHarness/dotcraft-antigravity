@@ -165,7 +165,7 @@ internal sealed class AntigravityUsage(
 
         await using var dir = new PrivateDirectory(root, "usage-");
         var (isolatedHome, _) = await AntigravityEnvironment.PrepareIsolatedHomeAsync(
-            dir, settings.AllowAiCredits, null, timeout.Token, configDirectory, disableSlashCommands: false);
+            dir, settings.AllowAiCredits, timeout.Token, configDirectory, disableSlashCommands: false);
         var env = AntigravityEnvironment.BuildChildEnvironment(isolatedHome, explicitConfigDir: configDirectory);
         var work = dir.EnsureSubdirectory("work");
 

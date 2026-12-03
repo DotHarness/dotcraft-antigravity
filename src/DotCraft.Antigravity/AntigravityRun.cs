@@ -1,3 +1,4 @@
+using System.Runtime.ExceptionServices;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using System.Threading.Channels;
@@ -21,13 +22,10 @@ internal sealed class AntigravityRun : IAsyncDisposable, IAcpClientHandler
     private readonly TimeProvider _clock;
     private readonly CancellationTokenSource _stopping;
     private readonly object _state = new();
-    private readonly HashSet<string> _readPaths;
 
     private PrivateDirectory? _directory;
-    private string? _handoffPath;
     private string _geminiDir = "";
     private string _home = "";
-    private string _workDir = "";
     private AntigravityMcpServer? _mcp;
     private AntigravityProcess? _process;
     private AcpV1Client? _client;
@@ -41,6 +39,7 @@ internal sealed class AntigravityRun : IAsyncDisposable, IAcpClientHandler
     private JsonArray? _expected;
     private AntigravityCheckpoint? _interrupted;
     private AntigravityCheckpoint? _lastFinishedInput;
+    private Exception? _failure;
     private PromptTurn? _turn;
     private Timer? _toolTimer;
     private CancellationTokenSource? _watchdog;
@@ -49,17 +48,18 @@ internal sealed class AntigravityRun : IAsyncDisposable, IAcpClientHandler
 
     public DateTimeOffset LastUsed { get; private set; }
     public bool IsBusy => Volatile.Read(ref _busy) != 0;
-    public bool IsWaiting => _session?.IsOpen == true && (_expected is not null || _interrupted is not null);
+    public Exception? Failure => Volatile.Read(ref _failure);
+    public bool HasDispatchedPrompt { get; private set; }
+    public bool IsOpen => _session?.IsOpen == true;
+    public bool IsWaiting => Failure is null && IsOpen && (_expected is not null || _interrupted is not null);
     public bool AwaitingTools => _awaitingCalls.Length > 0;
     public ChannelReader<ChatResponseUpdate> Output => _output.Reader;
     public ProviderConversationIdentity? Identity => _identity;
-    public (string Text, List<string> MediaPaths, string? HandoffPath)? RespawnInput { get; private set; }
 
     public AntigravityRun(
         AntigravitySettings settings, string root, AntigravityLimits limits, AntigravityRequest request,
         CancellationToken stopping, ProviderConversationIdentity? identity, TimeProvider clock, PrivateDirectory? existingDirectory = null,
-        string? resumeConversationId = null, IEnumerable<string>? existingMediaPaths = null,
-        string? existingHandoffPath = null, string? configDirectory = null, TimeSpan? toolBatchWindow = null)
+        string? resumeConversationId = null, string? configDirectory = null, TimeSpan? toolBatchWindow = null)
     {
         _settings = settings;
         _limits = limits;
@@ -71,45 +71,31 @@ internal sealed class AntigravityRun : IAsyncDisposable, IAcpClientHandler
         _directory = existingDirectory ?? PrivateDirectory.CreateRun(root);
         _configDirectory = configDirectory;
         _toolBatchWindow = toolBatchWindow ?? DefaultToolBatchWindow;
-        _readPaths = new(existingMediaPaths ?? [], OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal);
-        _handoffPath = existingHandoffPath;
     }
 
-    public async Task<bool> StartAsync(string? input, IEnumerable<string>? mediaPaths, CancellationToken ct)
+    public async Task StartAsync(AIContent[]? input, CancellationToken ct)
     {
         var directory = _directory!;
         var (exe, found) = AntigravityEnvironment.ResolveExecutable(_settings.ExecutablePath);
         if (!found)
             throw new InvalidOperationException($"Antigravity.CliNotFound: {AntigravityAccount.InstallHint}");
 
-        if (input is null)
-            (input, mediaPaths, _handoffPath) = await _request.BuildColdInputAsync(directory, ct);
-        if (_handoffPath is not null) _readPaths.Add(_handoffPath);
-        if (mediaPaths is not null) _readPaths.UnionWith(mediaPaths);
-
+        input ??= await _request.BuildColdInputAsync(directory, ct);
         (_home, _geminiDir) = await AntigravityEnvironment.PrepareIsolatedHomeAsync(
-            directory, _settings.AllowAiCredits, _readPaths, ct, _configDirectory);
+            directory, _settings.AllowAiCredits, ct, _configDirectory);
         var work = directory.EnsureSubdirectory("work");
-        _workDir = work;
-        var agents = Path.Combine(work, ".agents");
-        if (Directory.Exists(agents))
-            Directory.Delete(agents, recursive: true);
-        var relayPath = _request.UseCustomAgent
-            ? Path.Combine("work", ".agents", "agents", AntigravityRequest.RelayAgentName, "agent.md")
-            : Path.Combine("work", AntigravityRequest.RulesFileName);
-        await directory.WriteAsync(relayPath, _request.BuildRelayMarkdown(_readPaths.Count > 0), ct);
+        var relayPath = Path.Combine("work", ".agents", "agents", AntigravityRequest.RelayAgentName, "agent.md");
+        await directory.WriteAsync(relayPath, _request.BuildRelayMarkdown(), ct);
 
         if (_request.Tools.Count > 0)
         {
-            _mcp = new(_request.Tools, OnToolCall, _stopping.Token);
+            _mcp = new(_request.Tools, OnToolCall, _stopping.Token, _request.AllowHistoryLookup ? directory : null);
             await _mcp.StartAsync(ct);
         }
 
         var env = AntigravityEnvironment.BuildChildEnvironment(_home, explicitConfigDir: _configDirectory);
         env.Remove("ANTIGRAVITY_CONFIG_DIR");
-        string[] args = _request.UseCustomAgent
-            ? ["acp", "--process-per-session", "--agent", AntigravityRequest.RelayAgentName]
-            : ["acp", "--process-per-session"];
+        string[] args = ["acp", "--process-per-session", "--agent", AntigravityRequest.RelayAgentName];
         _process = new(exe, work, args, env, pidFileDirectory: directory.Path);
         _client = new AcpV1Client(
             new AntigravityAcpTransport(_process),
@@ -131,20 +117,14 @@ internal sealed class AntigravityRun : IAsyncDisposable, IAcpClientHandler
         {
             throw new TimeoutException("Antigravity.Timeout: The CLI did not open the ACP session.");
         }
-        catch (Exception ex) when (_resumeId is not null && ex is IOException or InvalidDataException or AcpRpcException or JsonException)
-        {
-            var classified = Classify(ex);
-            if (classified is ProviderFailureException) throw classified;
-            return false;
-        }
-        catch (Exception ex) when (ex is IOException or AcpRpcException or JsonException)
+        catch (Exception ex) when (ex is (IOException or AcpRpcException or JsonException) and not AntigravityResumeUnavailableException)
         {
             throw Classify(ex);
         }
 
+        var blocks = _session.EncodePrompt(input);
         await SelectModelAsync(_request, ct);
-        lock (_state) StartPromptLocked(AntigravityAcpSession.TextPrompt(input));
-        return true;
+        lock (_state) StartPromptLocked(blocks);
     }
 
     public async Task<ResumeOutcome> TryResumeAsync(AntigravityRequest request, ProviderConversationIdentity? identity, CancellationToken ct)
@@ -155,6 +135,7 @@ internal sealed class AntigravityRun : IAsyncDisposable, IAcpClientHandler
         string[] callIds;
         lock (_state)
         {
+            ThrowIfFailedLocked();
             if (!IsWaiting || _request.ResumeFingerprint != request.ResumeFingerprint)
                 return ResumeOutcome.Incompatible;
             interrupted = _interrupted;
@@ -167,9 +148,16 @@ internal sealed class AntigravityRun : IAsyncDisposable, IAcpClientHandler
         {
             if (_identity?.TurnId != identity?.TurnId || added is null
                 || added.Length < callIds.Length
-                || !added.Take(callIds.Length).All(n => n?["role"]?.GetValue<string>() == "tool" && n["content"]?["CallId"] is not null)
-                || !request.TryBuildSteerPrompt(added.AsSpan(callIds.Length), _session?.SupportsImagePrompt == true, out var guidance))
+                || !added.Take(callIds.Length).All(n => n?["role"]?.GetValue<string>() == "tool" && n["content"]?["CallId"] is not null))
                 return ResumeOutcome.Incompatible;
+
+            ContentBlock[]? guidance = null;
+            if (added.Length > callIds.Length)
+            {
+                if (request.BuildIncrementalUserInput(added.AsSpan(callIds.Length)) is not { } steer)
+                    return ResumeOutcome.Incompatible;
+                guidance = _session!.EncodePrompt(steer);
+            }
 
             var results = request.Messages.Where(m => m.Role == ChatRole.Tool).SelectMany(m => m.Contents)
                 .OfType<FunctionResultContent>().TakeLast(callIds.Length).ToArray();
@@ -179,6 +167,7 @@ internal sealed class AntigravityRun : IAsyncDisposable, IAcpClientHandler
             Task<PromptResponse>? superseded = null;
             lock (_state)
             {
+                ThrowIfFailedLocked();
                 if (!IsWaiting || _turn != pending) return ResumeOutcome.Incompatible;
                 BeginSampleLocked(request, identity);
                 if (guidance is not null)
@@ -201,27 +190,20 @@ internal sealed class AntigravityRun : IAsyncDisposable, IAcpClientHandler
             return ResumeOutcome.Resumed;
         }
 
-        (string Text, List<string> MediaPaths, string? HandoffPath)? next = null;
-        if (interrupted is not null)
-            next = await request.BuildResumeInputAsync(interrupted, _directory!, ct);
-        else if (added is not null && await request.BuildIncrementalUserInputAsync(added, _directory!, ct) is { } incremental)
-            next = (incremental.Text, incremental.MediaPaths, null);
-        if (next is not { } input) return ResumeOutcome.Incompatible;
+        var next = interrupted is not null
+            ? await request.BuildResumeInputAsync(interrupted, _directory!, ct)
+            : added is not null ? request.BuildIncrementalUserInput(added) : null;
+        if (next is null) return ResumeOutcome.Incompatible;
 
-        if (input.MediaPaths.Any(path => !_readPaths.Contains(path))
-            || input.HandoffPath is not null && _handoffPath is null)
-        {
-            RespawnInput = input;
-            return ResumeOutcome.NeedsConversationRespawn;
-        }
-
+        var blocks = _session!.EncodePrompt(next);
         await SelectModelAsync(request, ct);
         AntigravityEnvironment.SyncIsolatedToken(_home, _configDirectory);
         lock (_state)
         {
+            ThrowIfFailedLocked();
             if (!IsWaiting) return ResumeOutcome.Incompatible;
             BeginSampleLocked(request, identity);
-            StartPromptLocked(AntigravityAcpSession.TextPrompt(input.Text));
+            StartPromptLocked(blocks);
         }
         return ResumeOutcome.Resumed;
     }
@@ -246,6 +228,7 @@ internal sealed class AntigravityRun : IAsyncDisposable, IAcpClientHandler
         Task<PromptResponse>? reply;
         lock (_state)
         {
+            if (_failure is not null) return false;
             turn = _turn;
             if (turn is null)
             {
@@ -283,6 +266,7 @@ internal sealed class AntigravityRun : IAsyncDisposable, IAcpClientHandler
 
         lock (_state)
         {
+            if (_failure is not null) return false;
             _interrupted = CaptureInterruptedLocked(turn) ?? _interrupted;
             _turn = null;
             _expected = null;
@@ -307,7 +291,7 @@ internal sealed class AntigravityRun : IAsyncDisposable, IAcpClientHandler
             if (_turn is not null) return null;
             if (_interrupted is not null) return _interrupted;
             return _expected is { } history && _session?.Id is { Length: > 0 } id
-                ? AntigravityCheckpoint.Capture(id, _request.ResumeFingerprint, history, _readPaths, _handoffPath)
+                ? AntigravityCheckpoint.Capture(id, _request.ResumeFingerprint, history)
                 : null;
         }
     }
@@ -315,14 +299,30 @@ internal sealed class AntigravityRun : IAsyncDisposable, IAcpClientHandler
     public AntigravityCheckpoint? GetInterruptedCheckpoint()
     {
         lock (_state)
+        {
+            if (_failure is not null) return _interrupted;
             return _turn is { } turn ? CaptureInterruptedLocked(turn) ?? _interrupted
                 : IsBusy ? _lastFinishedInput ?? GetCheckpoint() : GetCheckpoint();
+        }
     }
+
+    public AntigravityCheckpoint? GetFailureCheckpoint(Exception error)
+    {
+        lock (_state)
+        {
+            if (!CanResumeAfter(error)) return null;
+            FailLocked(error);
+            return GetCheckpoint();
+        }
+    }
+
+    public static bool CanResumeAfter(Exception error) => error is not (UnauthorizedToolCompletedException or AntigravityResumeUnavailableException)
+        and not ProviderFailureException { Failure.Kind: ProviderFailureKind.Unauthorized };
 
     private AntigravityCheckpoint? CaptureInterruptedLocked(PromptTurn turn) =>
         turn.Accepted && _session?.Id is { Length: > 0 } id
             ? AntigravityCheckpoint.Capture(id, turn.Submitted.ResumeFingerprint, turn.Submitted.History,
-                _readPaths, _handoffPath, submittedMessageCount: turn.Submitted.Messages.Length)
+                submittedMessageCount: turn.Submitted.Messages.Length)
             : null;
 
     public async Task<PrivateDirectory?> DetachDirectoryForShelfAsync()
@@ -353,6 +353,7 @@ internal sealed class AntigravityRun : IAsyncDisposable, IAcpClientHandler
 
     private void SendPromptLocked(PromptTurn turn, ContentBlock[] blocks)
     {
+        HasDispatchedPrompt = true;
         var reply = _session!.PromptAsync(blocks, _stopping.Token);
         turn.Reply = reply;
         _ = ObservePromptAsync(turn, reply);
@@ -376,9 +377,9 @@ internal sealed class AntigravityRun : IAsyncDisposable, IAcpClientHandler
                         ? $"The built-in tool '{blocked[0]}' is disabled"
                         : $"The built-in tools {string.Join(", ", blocked.Select(name => $"'{name}'"))} are disabled";
                     blocked.Clear();
-                    SendPromptLocked(turn, AntigravityAcpSession.TextPrompt(
+                    SendPromptLocked(turn, [ContentBlock.FromText(
                         $"{summary} by the DotCraft relay (this is not a user denial of the task or target). " +
-                        "Continue using only the declared dotcraft MCP tools, or answer directly if no tool is needed."));
+                        "Continue using only the declared dotcraft MCP tools, or answer directly if no tool is needed.")]);
                     StartWatchdogLocked();
                     return;
                 }
@@ -421,13 +422,12 @@ internal sealed class AntigravityRun : IAsyncDisposable, IAcpClientHandler
             if (_turn is { Stopping: false } turn && parameters.SessionId.Value == _session?.Id)
             {
                 var id = parameters.ToolCall.ToolCallId;
-                var request = AntigravityAcpToolPolicy.ToolDetails.From(parameters.ToolCall);
                 var previous = turn.ToolCalls.GetValueOrDefault(id);
-                if (AllowsTool(request))
-                    selected = parameters.Options.FirstOrDefault(option => option.Kind == PermissionOptionKind.AllowOnce);
+                var details = previous.Details.Merge(AntigravityAcpToolPolicy.ToolDetails.From(parameters.ToolCall));
+                if (!previous.PermissionDenied && CheckTool(details) == AntigravityAcpToolPolicy.Decision.Allowed)
+                    selected = parameters.Options.FirstOrDefault(option => option.Kind == PermissionOptionKind.AllowOnce) ?? selected;
 
                 bool rejected = selected?.Kind != PermissionOptionKind.AllowOnce;
-                var details = previous.Details.Merge(request);
                 turn.ToolCalls[id] = (details, rejected);
                 if (rejected)
                     turn.RecordBlockedNativeTool(details.EffectiveName ?? "unknown");
@@ -494,8 +494,11 @@ internal sealed class AntigravityRun : IAsyncDisposable, IAcpClientHandler
         return ValueTask.CompletedTask;
     }
 
-    private bool AllowsTool(AntigravityAcpToolPolicy.ToolDetails details) =>
-        AntigravityAcpToolPolicy.Allows(details, _request.Tools, _readPaths, _workDir);
+    private AntigravityAcpToolPolicy.Decision CheckTool(AntigravityAcpToolPolicy.ToolDetails details) =>
+        AntigravityAcpToolPolicy.Check(details, IsDeclaredTool);
+
+    private bool IsDeclaredTool(string name) =>
+        _request.Tools.Contains(name) || _request.AllowHistoryLookup && name == AntigravityHandoff.ToolName;
 
     private void HandleToolUpdateLocked(PromptTurn turn, ToolCallId id, AntigravityAcpToolPolicy.ToolDetails update, bool completed)
     {
@@ -504,14 +507,14 @@ internal sealed class AntigravityRun : IAsyncDisposable, IAcpClientHandler
         turn.ToolCalls[id] = (details, previous.PermissionDenied);
         var name = details.EffectiveName;
 
-        if (!previous.PermissionDenied && AllowsTool(details))
+        var decision = CheckTool(details);
+        if (!previous.PermissionDenied)
         {
-            StopWatchdogLocked();
-            return;
+            if (decision == AntigravityAcpToolPolicy.Decision.Allowed)
+                StopWatchdogLocked();
+            if (decision != AntigravityAcpToolPolicy.Decision.Forbidden)
+                return;
         }
-
-        if (!previous.PermissionDenied && name is null && previous.Details.EffectiveName is null)
-            return;
 
         if (completed)
             FailLocked(new UnauthorizedToolCompletedException(
@@ -561,7 +564,7 @@ internal sealed class AntigravityRun : IAsyncDisposable, IAcpClientHandler
     }
 
     private JsonArray SnapshotWithAssistant(IEnumerable<AIContent> content) =>
-        AntigravityRequest.Snapshot(_request.Messages.Append(new ChatMessage(ChatRole.Assistant, content.ToList())), reasoning: false);
+        AntigravityRequest.Snapshot(_request.Messages.Append(new ChatMessage(ChatRole.Assistant, content.ToList())));
 
     private ChatResponseUpdate Update(IList<AIContent> contents, ChatFinishReason? finish = null) =>
         new(ChatRole.Assistant, contents)
@@ -621,9 +624,23 @@ internal sealed class AntigravityRun : IAsyncDisposable, IAcpClientHandler
 
     private void FailLocked(Exception error)
     {
+        if (_turn is not { } turn) return;
         StopTimersLocked();
+        _interrupted = CanResumeAfter(error) ? CaptureInterruptedLocked(turn) : null;
         _expected = null;
+        _turn = null;
+        _awaitingCalls = [];
+        _stagedCalls.Clear();
+        Volatile.Write(ref _failure, error);
         _output.Writer.TryComplete(error);
+    }
+
+    private void ThrowIfFailedLocked()
+    {
+        if (_failure is null && _turn is { Stopping: false } && !IsOpen)
+            FailLocked(Classify(new IOException("The Antigravity ACP connection closed.")));
+        if (_failure is { } error)
+            ExceptionDispatchInfo.Throw(error);
     }
 
     private Exception Classify(Exception error) => error is UnauthorizedToolCompletedException or OperationCanceledException or ProviderFailureException
@@ -680,5 +697,5 @@ internal sealed class AntigravityRun : IAsyncDisposable, IAcpClientHandler
         }
     }
 
-    internal enum ResumeOutcome { Incompatible, Resumed, NeedsConversationRespawn }
+    internal enum ResumeOutcome { Incompatible, Resumed }
 }

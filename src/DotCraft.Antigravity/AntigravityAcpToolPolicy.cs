@@ -8,60 +8,39 @@ internal sealed class UnauthorizedToolCompletedException(string message) : Inval
 
 internal static class AntigravityAcpToolPolicy
 {
-    public static bool Allows(
-        ToolDetails tool,
-        AntigravityTools tools,
-        IReadOnlySet<string> allowedPaths,
-        string? workDirectory)
+    internal enum Decision
+    {
+        Incomplete,
+        Allowed,
+        Forbidden
+    }
+
+    public static Decision Check(ToolDetails tool, Func<string, bool> isDeclared)
     {
         const string prefix = "mcp_dotcraft_";
         var name = tool.EffectiveName;
-        if (name?.StartsWith(prefix, StringComparison.Ordinal) == true)
-            return tools.Contains(name[prefix.Length..]);
+        if (name is null)
+            return Decision.Incomplete;
+        if (name.StartsWith(prefix, StringComparison.Ordinal))
+            return isDeclared(name[prefix.Length..]) ? Decision.Allowed : Decision.Forbidden;
+        if (name != "call_mcp_tool")
+            return Decision.Forbidden;
 
-        bool hasRawInput = tool.RawInput.ValueKind == JsonValueKind.Object;
-        bool hasArgs = tool.Args.ValueKind == JsonValueKind.Object;
-        return (hasRawInput || hasArgs)
-            && (!hasRawInput || AllowsTarget(name, tool.RawInput, tools, allowedPaths, workDirectory))
-            && (!hasArgs || AllowsTarget(name, tool.Args, tools, allowedPaths, workDirectory));
-    }
-
-    private static bool AllowsTarget(
-        string? name,
-        JsonElement input,
-        AntigravityTools tools,
-        IReadOnlySet<string> allowedPaths,
-        string? workDirectory)
-    {
-        if (name == "call_mcp_tool")
+        var decision = Decision.Incomplete;
+        foreach (var input in new[] { tool.RawInput, tool.Args })
         {
+            if (input.ValueKind != JsonValueKind.Object)
+                continue;
+
             var server = StringProperty(input, "ServerName", "serverName", "server_name");
             var target = StringProperty(input, "ToolName", "toolName", "tool_name");
-            return server == AntigravityTools.ServerName && target is not null && tools.Contains(target);
+            if (server is not null && server != AntigravityTools.ServerName
+                || target is not null && !isDeclared(target))
+                return Decision.Forbidden;
+            if (server is not null && target is not null)
+                decision = Decision.Allowed;
         }
-        if (name is not ("read_file" or "view_file")) return false;
-        var path = StringProperty(input, "Path", "path", "AbsolutePath");
-        if (string.IsNullOrWhiteSpace(path))
-            return false;
-        try
-        {
-            var fullPath = Path.IsPathFullyQualified(path)
-                ? Path.GetFullPath(path)
-                : string.IsNullOrWhiteSpace(workDirectory) ? null : Path.GetFullPath(path, workDirectory);
-            if (fullPath is null)
-                return false;
-            if (allowedPaths.Contains(fullPath))
-                return true;
-            if (string.IsNullOrWhiteSpace(workDirectory))
-                return false;
-            var rulesPath = Path.GetFullPath(Path.Combine(workDirectory, AntigravityRequest.RulesFileName));
-            return string.Equals(fullPath, rulesPath,
-                OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal);
-        }
-        catch (Exception ex) when (ex is ArgumentException or NotSupportedException or IOException)
-        {
-            return false;
-        }
+        return decision;
     }
 
     internal readonly record struct ToolDetails(
@@ -78,13 +57,16 @@ internal static class AntigravityAcpToolPolicy
 
         public ToolDetails Merge(ToolDetails update)
         {
-            bool replacesInput = update.RawInput.ValueKind != JsonValueKind.Undefined || update.Args.ValueKind != JsonValueKind.Undefined;
+            bool replacesInput = IsPresent(update.RawInput) || IsPresent(update.Args);
             return new(
-                update.Name.HasValue ? update.Name : Name,
-                update.Title.HasValue ? update.Title : Title,
+                update.Name.GetValueOrDefault() is not null ? update.Name : Name,
+                update.Title.GetValueOrDefault() is not null ? update.Title : Title,
                 replacesInput ? update.RawInput : RawInput,
                 replacesInput ? update.Args : Args);
         }
+
+        private static bool IsPresent(JsonElement value) =>
+            value.ValueKind is not (JsonValueKind.Undefined or JsonValueKind.Null);
 
         private static JsonElement ReadArgs(Dictionary<string, JsonElement>? extensions) =>
             extensions is not null && extensions.TryGetValue("args", out var args) ? args : default;

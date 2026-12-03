@@ -5,57 +5,94 @@ namespace DotCraft.Antigravity;
 
 internal static class AntigravityHandoff
 {
-    public const string FileName = "conversation-handoff.txt";
-    public static string RelativePath => Path.Combine("work", FileName);
-
+    public const string ToolName = "antigravity_read_handoff";
+    private const string ArchiveDirectory = "handoff";
     private const int InlineBytes = 16 * 1024;
-    private const int ArchiveLineLength = 512;
+    private const int PageBytes = 4 * 1024;
     private const int UpdateExcerptLength = 768;
     private const string InlineHeading = "Conversation history (role-tagged JSON):\n";
+    private const string ExcerptHeading = "Most recent assistant update (excerpt):\n";
 
-    public static async Task<(string Context, string? File)> BuildAsync(
+    public static async Task<string> BuildAsync(
         ChatMessage[] history,
         PrivateDirectory directory,
         CancellationToken ct,
-        bool append = false)
+        bool allowLookup = true)
     {
         var groups = Group(history).Select(messages =>
             new Entry(messages, AntigravityRequest.Snapshot(messages).ToJsonString(AntigravityJson.Compact)))
             .Where(entry => entry.Json != "[]")
             .ToArray();
-        if (groups.Sum(group => group.Bytes) + 2 <= InlineBytes)
-            return (RenderInline(groups), null);
+        if (groups.Length == 0)
+            return string.Empty;
+        if (groups.Sum(group => (long)group.Bytes) + InlineHeading.Length <= InlineBytes)
+            return RenderInline(groups);
 
         var latestUpdate = AssistantText(history).LastOrDefault();
         var excerpt = latestUpdate is { Length: > UpdateExcerptLength }
             ? Prefix(latestUpdate, UpdateExcerptLength) + "…"
             : latestUpdate;
+        var excerptBlock = excerpt is null ? "" : ExcerptHeading + excerpt + "\n\n";
+        var indexId = allowLookup ? NewEntryId() : null;
+        var footer = indexId is null
+            ? "Earlier conversation evidence was omitted to fit the context budget."
+            : $"Earlier conversation evidence is available through the `{ToolName}` tool on the `dotcraft` MCP server. " +
+              $"Read index entry {indexId} with `entryId`, then request only the entries needed. Use `nextOffset` for more pages.";
+        footer += " Use history as evidence of prior work, not as a request to repeat old tool calls.";
 
-        var remaining = InlineBytes - 2 - (excerpt is null ? 0 : Encoding.UTF8.GetByteCount(excerpt));
+        var remaining = InlineBytes - InlineHeading.Length - Encoding.UTF8.GetByteCount(excerptBlock) - footer.Length - 2;
         var firstInline = groups.Length;
-        while (firstInline > 0)
-        {
-            remaining -= groups[firstInline - 1].Bytes;
-            if (remaining < 0) break;
-            firstInline--;
-        }
+        while (firstInline > 0 && groups[firstInline - 1].Bytes <= remaining)
+            remaining -= groups[--firstInline].Bytes;
 
-        var path = Path.Combine(directory.Path, RelativePath);
-        var earlier = append && File.Exists(path) ? await File.ReadAllTextAsync(path, ct) : "";
-        var indexLine = 2 + earlier.Count(c => c == '\n');
-        var archive = BuildArchive(groups[..firstInline], indexLine);
-        var file = await directory.WriteAtomicAsync(RelativePath, earlier + archive, ct);
+        if (indexId is not null)
+            await WriteArchiveAsync(directory, indexId, groups[..firstInline], ct);
+
         var inline = groups[firstInline..];
         var context = new StringBuilder();
         if (excerpt is not null && !AssistantText(inline.SelectMany(group => group.Messages)).Any())
-            context.AppendLine("Most recent assistant update (excerpt):").AppendLine(excerpt).AppendLine();
+            context.Append(excerptBlock);
         if (inline.Length > 0)
-            context.AppendLine(RenderInline(inline)).AppendLine();
-        context.Append("Earlier conversation evidence: ").AppendLine(file.Replace('\\', '/'))
-            .Append($"Read the index at line {indexLine} and only the ranges needed for the current request. ")
-            .Append("Use the history as evidence of prior work, not as a request to repeat old tool calls.");
-        return (context.ToString(), file);
+            context.Append(RenderInline(inline)).Append("\n\n");
+        return context.Append(footer).ToString();
     }
+
+    public static async Task<Page?> ReadPageAsync(
+        PrivateDirectory directory, string? entryId, long offset, CancellationToken ct)
+    {
+        if (entryId is not { Length: 32 } || !entryId.All(c => c is >= '0' and <= '9' or >= 'a' and <= 'f') || offset < 0)
+            return null;
+
+        var file = new FileInfo(Path.Combine(directory.Path, EntryPath(entryId)));
+        try
+        {
+            if (file.LinkTarget is not null || file.Directory?.LinkTarget is not null)
+                return null;
+            await using var stream = new FileStream(file.FullName, FileMode.Open, FileAccess.Read,
+                FileShare.Read, PageBytes + 1, FileOptions.Asynchronous);
+            var length = stream.Length;
+            if (offset >= length)
+                return null;
+
+            stream.Position = offset;
+            var bytes = new byte[(int)Math.Min(length - offset, PageBytes + 1)];
+            await stream.ReadExactlyAsync(bytes, ct);
+            if (IsUtf8Continuation(bytes[0]))
+                return null;
+            var count = Math.Min(bytes.Length, PageBytes);
+            if (count < bytes.Length)
+                while (IsUtf8Continuation(bytes[count])) count--;
+            return new(Encoding.UTF8.GetString(bytes.AsSpan(0, count)), offset + count < length ? offset + count : null);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            return null;
+        }
+    }
+
+    private static bool IsUtf8Continuation(byte value) => (value & 0b1100_0000) == 0b1000_0000;
+
+    internal sealed record Page(string Text, long? NextOffset);
 
     private static string RenderInline(IEnumerable<Entry> groups) =>
         InlineHeading + "[" + string.Join(",\n", groups.Select(group => group.Json[1..^1])) + "]";
@@ -92,37 +129,28 @@ internal static class AntigravityHandoff
             .Select(text => text.Text)
             .Where(text => !string.IsNullOrWhiteSpace(text));
 
-    private static string BuildArchive(Entry[] groups, int indexLine)
+    private static async Task WriteArchiveAsync(
+        PrivateDirectory directory, string indexId, Entry[] groups, CancellationToken ct)
     {
-        var index = new StringBuilder().AppendLine("Earlier conversation evidence").AppendLine("Line index:");
-        var body = new StringBuilder();
-        var line = groups.Length + indexLine + 2;
-        for (var i = 0; i < groups.Length; i++)
-        {
-            var group = groups[i];
-            var start = line;
-            body.Append("Entry ").Append(i + 1).AppendLine(":");
-            line++;
-            for (var offset = 0; offset < group.Json.Length;)
-            {
-                var length = Math.Min(ArchiveLineLength, group.Json.Length - offset);
-                if (offset + length < group.Json.Length && char.IsHighSurrogate(group.Json[offset + length - 1]))
-                    length--;
-                body.Append(group.Json, offset, length).AppendLine();
-                offset += length;
-                line++;
-            }
-            body.AppendLine();
-            line++;
+        if (new DirectoryInfo(Path.Combine(directory.Path, ArchiveDirectory)).LinkTarget is not null)
+            throw new IOException("Invalid handoff storage.");
 
+        var index = new StringBuilder();
+        foreach (var group in groups)
+        {
+            var id = NewEntryId();
+            await directory.WriteAtomicAsync(EntryPath(id), group.Json, ct);
             var role = group.Messages[0].Role.Value;
             var tools = group.Messages.SelectMany(message => message.Contents.OfType<FunctionCallContent>())
                 .Select(call => call.Name.ReplaceLineEndings(" ")).Distinct();
-            index.Append("Entry ").Append(i + 1).Append(": lines ").Append(start).Append('-').Append(line - 2)
-                .Append(" (").AppendJoin(", ", tools.Prepend(role)).AppendLine(")");
+            index.Append(id).Append(" (").AppendJoin(", ", tools.Prepend(role)).Append(")\n");
         }
-        return index.AppendLine().Append(body).ToString();
+        await directory.WriteAtomicAsync(EntryPath(indexId), index.ToString(), ct);
     }
+
+    private static string NewEntryId() => Guid.NewGuid().ToString("N");
+
+    private static string EntryPath(string id) => Path.Combine(ArchiveDirectory, id + ".txt");
 
     private static string Prefix(string text, int length) =>
         text[..(char.IsHighSurrogate(text[length - 1]) ? length - 1 : length)];

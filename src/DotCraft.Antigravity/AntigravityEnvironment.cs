@@ -101,7 +101,6 @@ internal static partial class AntigravityEnvironment
     public static async Task<(string IsolatedHome, string IsolatedGeminiDir)> PrepareIsolatedHomeAsync(
         PrivateDirectory directory,
         bool allowAiCredits,
-        IEnumerable<string>? allowedReadPaths,
         CancellationToken ct,
         string? explicitConfigDir = null,
         bool disableSlashCommands = true)
@@ -112,29 +111,16 @@ internal static partial class AntigravityEnvironment
         SyncIsolatedToken(isolatedHome, explicitConfigDir);
         LinkMacOsKeychains(isolatedHome, explicitConfigDir);
 
-        await WriteSettingsAsync(directory, allowAiCredits, allowedReadPaths, ct, disableSlashCommands);
+        await WriteSettingsAsync(directory, allowAiCredits, ct, disableSlashCommands);
         return (isolatedHome, isolatedGeminiDir);
     }
 
     private static async Task WriteSettingsAsync(
         PrivateDirectory directory,
         bool allowAiCredits,
-        IEnumerable<string>? allowedReadPaths,
         CancellationToken ct,
         bool disableSlashCommands)
     {
-        var allow = new JsonArray { "mcp(dotcraft/*)" };
-        if (allowedReadPaths is not null)
-        {
-            var seen = new HashSet<string>(StringComparer.Ordinal);
-            foreach (var path in allowedReadPaths)
-            {
-                if (string.IsNullOrWhiteSpace(path) || !seen.Add(path)) continue;
-                allow.Add($"read_file({path})");
-                allow.Add($"view_file({path})");
-            }
-        }
-
         var settings = new JsonObject
         {
             ["agentMode"] = "",
@@ -145,10 +131,11 @@ internal static partial class AntigravityEnvironment
             ["useG1Credits"] = allowAiCredits,
             ["permissions"] = new JsonObject
             {
-                ["allow"] = allow,
+                ["allow"] = new JsonArray { "mcp(dotcraft/*)" },
                 ["deny"] = new JsonArray
                 {
                     "command(*)",
+                    "read_file(*)",
                     "write_file(*)",
                     "read_url(*)",
                     "execute_url(*)"
