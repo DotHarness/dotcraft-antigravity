@@ -275,7 +275,7 @@ public sealed class BackendResumeTests
         {
             history.Add(new(ChatRole.User, "Record earlier context."));
             history.Add(new(ChatRole.Assistant, [new FunctionCallContent("earlier-call", "earlier_tool")]));
-            history.Add(new(ChatRole.Tool, [new FunctionResultContent("earlier-call", new string('a', 20_000) + earlierEvidence)]));
+            history.Add(new(ChatRole.Tool, [new FunctionResultContent("earlier-call", new string('a', AntigravityHandoff.DefaultInlineBytes + 4 * 1024) + earlierEvidence)]));
         }
         history.Add(new(ChatRole.User, "Complete the first task."));
         string? conversationId;
@@ -295,7 +295,7 @@ public sealed class BackendResumeTests
                 var toolRound = await fixture.Client.GetResponseAsync(history, options);
                 history.AddRange(toolRound.Messages);
                 foreach (var call in toolRound.Messages.SelectMany(m => m.Contents).OfType<FunctionCallContent>())
-                    history.Add(new(ChatRole.Tool, [new FunctionResultContent(call.CallId, new string('b', 20_000) + interruptedEvidence)]));
+                    history.Add(new(ChatRole.Tool, [new FunctionResultContent(call.CallId, new string('b', AntigravityHandoff.DefaultInlineBytes + 4 * 1024) + interruptedEvidence)]));
             }
             else
             {

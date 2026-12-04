@@ -70,7 +70,7 @@ public sealed class BackendHandoffTests
     [
         new(ChatRole.User, "Inspect the initial state."),
         new(ChatRole.Assistant, [new FunctionCallContent("call-archive", "archive_probe")]),
-        new(ChatRole.Tool, [new FunctionResultContent("call-archive", new string('x', 48 * 1024) + "archive-only-evidence")]),
+        new(ChatRole.Tool, [new FunctionResultContent("call-archive", new string('x', AntigravityHandoff.DefaultInlineBytes + 16 * 1024) + "archive-only-evidence")]),
         new(ChatRole.User, "Check the current state."),
         new(ChatRole.Assistant, [new FunctionCallContent("call-recent", "current_probe")]),
         new(ChatRole.Tool, [new FunctionResultContent("call-recent", "current-check-result")]),

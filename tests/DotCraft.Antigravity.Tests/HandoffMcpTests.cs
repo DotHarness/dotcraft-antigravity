@@ -29,8 +29,8 @@ public sealed class HandoffMcpTests
             new(ChatRole.Assistant, [new FunctionCallContent("recent", lateTool)]),
             new(ChatRole.Tool, [new FunctionResultContent("recent", "recent outcome")])
         ];
-        var prompt = await AntigravityHandoff.BuildAsync(history, directory, default);
-        Assert.True(Encoding.UTF8.GetByteCount(prompt) <= 16 * 1024);
+        var prompt = await AntigravityHandoff.BuildAsync(history, directory, default, inlineBytes: AntigravityHandoff.MinInlineBytes);
+        Assert.True(Encoding.UTF8.GetByteCount(prompt) <= AntigravityHandoff.MinInlineBytes);
         Assert.Contains(lateTool, prompt);
         Assert.Contains("recent outcome", prompt);
         Assert.DoesNotContain(earlyTool, prompt);
@@ -56,7 +56,7 @@ public sealed class HandoffMcpTests
         Assert.DoesNotContain("not in the handoff", archived);
 
         var appendedPrompt = await AntigravityHandoff.BuildAsync(
-            [new(ChatRole.User, "later evidence " + new string('x', 20 * 1024))], directory, default);
+            [new(ChatRole.User, "later evidence " + new string('x', 20 * 1024))], directory, default, inlineBytes: AntigravityHandoff.MinInlineBytes);
         var appendedId = IndexId(appendedPrompt);
         Assert.NotEqual(indexId, appendedId);
         var (appendedIndex, _) = await ReadPageAsync(client, appendedId);
@@ -72,9 +72,9 @@ public sealed class HandoffMcpTests
         await using var first = new PrivateDirectory(Path.GetTempPath(), "agy-handoff-");
         await using var second = new PrivateDirectory(Path.GetTempPath(), "agy-handoff-");
         var firstPrompt = await AntigravityHandoff.BuildAsync(
-            [new(ChatRole.User, new string('a', 20 * 1024))], first, default);
+            [new(ChatRole.User, new string('a', 20 * 1024))], first, default, inlineBytes: AntigravityHandoff.MinInlineBytes);
         var secondPrompt = await AntigravityHandoff.BuildAsync(
-            [new(ChatRole.User, new string('b', 20 * 1024))], second, default);
+            [new(ChatRole.User, new string('b', 20 * 1024))], second, default, inlineBytes: AntigravityHandoff.MinInlineBytes);
 
         await using var firstServer = CreateServer(first);
         await using var secondServer = CreateServer(second);
@@ -106,8 +106,58 @@ public sealed class HandoffMcpTests
     {
         await using var directory = new PrivateDirectory(Path.GetTempPath(), "agy-handoff-");
         await AntigravityHandoff.BuildAsync(
-            [new(ChatRole.User, new string('x', 20 * 1024))], directory, default, allowLookup: false);
+            [new(ChatRole.User, new string('x', 20 * 1024))], directory, default, allowLookup: false, inlineBytes: AntigravityHandoff.MinInlineBytes);
         Assert.Empty(Directory.EnumerateFileSystemEntries(directory.Path));
+    }
+
+    [Fact]
+    public async Task CompactedHistoryWithinDefaultBudgetStaysInlineWithoutArchive()
+    {
+        await using var directory = new PrivateDirectory(Path.GetTempPath(), "agy-handoff-");
+        const string summary = "This session is being continued from a previous conversation that ran out of context. The summary below covers the earlier portion of the conversation.\n\nSummary:\n- Completed earlier investigation.";
+        ChatMessage[] history =
+        [
+            new(ChatRole.User, summary),
+            new(ChatRole.Assistant, [new FunctionCallContent("c1", "CodeMode")]),
+            new(ChatRole.Tool, [new FunctionResultContent("c1", new string('a', 40 * 1024))]),
+            new(ChatRole.Assistant, [new FunctionCallContent("c2", "CodeMode")]),
+            new(ChatRole.Tool, [new FunctionResultContent("c2", new string('b', 24 * 1024) + "tail-marker")])
+        ];
+
+        var prompt = await AntigravityHandoff.BuildAsync(history, directory, default);
+        Assert.Contains("Completed earlier investigation.", prompt);
+        Assert.Contains("tail-marker", prompt);
+        Assert.DoesNotContain(AntigravityHandoff.ToolName, prompt);
+        Assert.Empty(Directory.EnumerateFileSystemEntries(directory.Path));
+    }
+
+    [Fact]
+    public async Task OverflowingCompactedHistoryKeepsLeadingSummaryInlineEvenWhenTailGroupExceedsBudget()
+    {
+        await using var directory = new PrivateDirectory(Path.GetTempPath(), "agy-handoff-");
+        const string summary = "This session is being continued from a previous conversation that ran out of context.\n\nSummary:\n- Keep this summary inline.";
+        ChatMessage[] history =
+        [
+            new(ChatRole.User, summary),
+            new(ChatRole.Assistant, [new FunctionCallContent("c1", "middle_tool")]),
+            new(ChatRole.Tool, [new FunctionResultContent("c1", new string('m', 12 * 1024))]),
+            new(ChatRole.Assistant, [new FunctionCallContent("c2", "huge_tail_tool")]),
+            new(ChatRole.Tool, [new FunctionResultContent("c2", new string('t', 24 * 1024))])
+        ];
+
+        var prompt = await AntigravityHandoff.BuildAsync(history, directory, default, inlineBytes: AntigravityHandoff.MinInlineBytes);
+        Assert.True(Encoding.UTF8.GetByteCount(prompt) <= AntigravityHandoff.MinInlineBytes);
+        Assert.Contains("Keep this summary inline.", prompt);
+        Assert.DoesNotContain("middle_tool", prompt);
+        Assert.DoesNotContain("huge_tail_tool", prompt);
+
+        await using var server = CreateServer(directory);
+        await server.StartAsync(default);
+        await using var client = await ConnectAsync(server);
+        var (index, _) = await ReadPageAsync(client, IndexId(prompt));
+        Assert.Contains("middle_tool", index);
+        Assert.Contains("huge_tail_tool", index);
+        Assert.Equal(2, index.Split('\n', StringSplitOptions.RemoveEmptyEntries).Length);
     }
 
     [Fact]
@@ -142,7 +192,7 @@ public sealed class HandoffMcpTests
         while (true)
         {
             var (page, next) = await ReadPageAsync(client, id, offset);
-            Assert.InRange(Encoding.UTF8.GetByteCount(page), 1, 4 * 1024);
+            Assert.InRange(Encoding.UTF8.GetByteCount(page), 1, AntigravityHandoff.PageBytes);
             text.Append(page);
             if (next is null)
                 return text.ToString();

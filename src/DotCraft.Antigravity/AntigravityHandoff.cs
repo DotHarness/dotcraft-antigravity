@@ -6,10 +6,12 @@ namespace DotCraft.Antigravity;
 internal static class AntigravityHandoff
 {
     public const string ToolName = "antigravity_read_handoff";
+    internal const int MinInlineBytes = 16 * 1024;
+    internal const int DefaultInlineBytes = 512 * 1024;
+    internal const int PageBytes = 16 * 1024;
     private const string ArchiveDirectory = "handoff";
-    private const int InlineBytes = 16 * 1024;
-    private const int PageBytes = 4 * 1024;
     private const int UpdateExcerptLength = 768;
+    private const string ContinuationSummaryPrefix = "This session is being continued from a previous conversation";
     private const string InlineHeading = "Conversation history (role-tagged JSON):\n";
     private const string ExcerptHeading = "Most recent assistant update (excerpt):\n";
 
@@ -17,7 +19,8 @@ internal static class AntigravityHandoff
         ChatMessage[] history,
         PrivateDirectory directory,
         CancellationToken ct,
-        bool allowLookup = true)
+        bool allowLookup = true,
+        int inlineBytes = DefaultInlineBytes)
     {
         var groups = Group(history).Select(messages =>
             new Entry(messages, AntigravityRequest.Snapshot(messages).ToJsonString(AntigravityJson.Compact)))
@@ -25,7 +28,7 @@ internal static class AntigravityHandoff
             .ToArray();
         if (groups.Length == 0)
             return string.Empty;
-        if (groups.Sum(group => (long)group.Bytes) + InlineHeading.Length <= InlineBytes)
+        if (groups.Sum(group => (long)group.Bytes) + InlineHeading.Length <= inlineBytes)
             return RenderInline(groups);
 
         var latestUpdate = AssistantText(history).LastOrDefault();
@@ -40,15 +43,21 @@ internal static class AntigravityHandoff
               $"Read index entry {indexId} with `entryId`, then request only the entries needed. Use `nextOffset` for more pages.";
         footer += " Use history as evidence of prior work, not as a request to repeat old tool calls.";
 
-        var remaining = InlineBytes - InlineHeading.Length - Encoding.UTF8.GetByteCount(excerptBlock) - footer.Length - 2;
+        var remaining = inlineBytes - InlineHeading.Length - Encoding.UTF8.GetByteCount(excerptBlock) - footer.Length - 2;
+        var headEnd = IsContinuationSummary(groups[0]) && groups[0].Bytes <= remaining ? 1 : 0;
+        if (headEnd > 0)
+            remaining -= groups[0].Bytes;
+
         var firstInline = groups.Length;
-        while (firstInline > 0 && groups[firstInline - 1].Bytes <= remaining)
+        while (firstInline > headEnd && groups[firstInline - 1].Bytes <= remaining)
             remaining -= groups[--firstInline].Bytes;
 
         if (indexId is not null)
-            await WriteArchiveAsync(directory, indexId, groups[..firstInline], ct);
+            await WriteArchiveAsync(directory, indexId, groups[headEnd..firstInline], ct);
 
-        var inline = groups[firstInline..];
+        var inline = headEnd > 0
+            ? [groups[0], .. groups[firstInline..]]
+            : groups[firstInline..];
         var context = new StringBuilder();
         if (excerpt is not null && !AssistantText(inline.SelectMany(group => group.Messages)).Any())
             context.Append(excerptBlock);
@@ -56,6 +65,11 @@ internal static class AntigravityHandoff
             context.Append(RenderInline(inline)).Append("\n\n");
         return context.Append(footer).ToString();
     }
+
+    private static bool IsContinuationSummary(Entry entry) =>
+        entry.Messages is [{ Role: var role, Contents: [TextContent text] }]
+        && role == ChatRole.User
+        && text.Text.StartsWith(ContinuationSummaryPrefix, StringComparison.Ordinal);
 
     public static async Task<Page?> ReadPageAsync(
         PrivateDirectory directory, string? entryId, long offset, CancellationToken ct)

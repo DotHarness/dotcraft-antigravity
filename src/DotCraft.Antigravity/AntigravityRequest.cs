@@ -116,7 +116,7 @@ internal sealed class AntigravityRequest
                 prefix.Append("The previous turn was interrupted. Use recorded progress as evidence. Do not rerun its tools.\n\n");
 
             prefix.Append(await AntigravityHandoff.BuildAsync(conversation[..trailingStart], directory, ct,
-                allowLookup: AllowHistoryLookup));
+                allowLookup: AllowHistoryLookup, inlineBytes: ResolveHandoffInlineBytes()));
             prefix.Append(trailingStart == conversation.Length
                 ? "\n\nContinue the conversation from the history above."
                 : "\n\nCurrent user request:\n");
@@ -148,6 +148,10 @@ internal sealed class AntigravityRequest
             prefix.Clear();
         }
     }
+
+    private int ResolveHandoffInlineBytes() => Runtime.ModelMetadata?.ContextWindow is > 0 and var window
+        ? (int)Math.Clamp(window * 2L, AntigravityHandoff.MinInlineBytes, AntigravityHandoff.DefaultInlineBytes)
+        : AntigravityHandoff.DefaultInlineBytes;
 
     public AIContent[]? BuildIncrementalUserInput(ReadOnlySpan<JsonNode?> added)
     {
