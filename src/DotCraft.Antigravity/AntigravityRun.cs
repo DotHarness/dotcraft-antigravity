@@ -33,6 +33,7 @@ internal sealed class AntigravityRun : IAsyncDisposable, IAcpClientHandler
     private AntigravityRequest _request;
     private ProviderConversationIdentity? _identity;
     private Channel<ChatResponseUpdate> _output = NewChannel();
+    private string _messageId = NewMessageId();
     private readonly List<AIContent> _turnContents = [];
     private readonly List<FunctionCallContent> _stagedCalls = [];
     private string[] _awaitingCalls = [];
@@ -341,6 +342,7 @@ internal sealed class AntigravityRun : IAsyncDisposable, IAcpClientHandler
         _awaitingCalls = [];
         _stagedCalls.Clear();
         _turnContents.Clear();
+        _messageId = NewMessageId();
         _output = NewChannel();
     }
 
@@ -570,10 +572,12 @@ internal sealed class AntigravityRun : IAsyncDisposable, IAcpClientHandler
         new(ChatRole.Assistant, contents)
         {
             ResponseId = _session?.Id,
-            MessageId = _session?.Id,
+            MessageId = _messageId,
             ModelId = _session?.ModelId,
             FinishReason = finish
         };
+
+    private static string NewMessageId() => $"agy_msg_{Guid.NewGuid():N}";
 
     private void StartWatchdogLocked()
     {

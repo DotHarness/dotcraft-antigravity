@@ -66,6 +66,15 @@ public sealed class BackendSamplingTests
 
         Assert.Equal("完成 ✓", next.Text);
         Assert.Equal(pid, Assert.Single(fixture.ChatPids));
+        var messageIds = new[] { first, final, next }
+            .Select(r => Assert.Single(r.Messages, m => m.Role == ChatRole.Assistant).MessageId)
+            .ToArray();
+        Assert.All(messageIds, id =>
+        {
+            Assert.False(string.IsNullOrWhiteSpace(id));
+            Assert.NotEqual(first.ResponseId, id);
+        });
+        Assert.Equal(3, messageIds.Distinct(StringComparer.Ordinal).Count());
         Assert.Equal(115, next.Usage!.InputTokenCount);
         Assert.Equal(15, next.Usage.OutputTokenCount);
         Assert.Equal(90, next.Usage.CachedInputTokenCount);
