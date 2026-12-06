@@ -7,7 +7,6 @@ namespace DotCraft.Antigravity;
 
 internal static partial class AntigravityEnvironment
 {
-    private static readonly string[] TokenFilenames = ["jetski-standalone-oauth-token", "antigravity-oauth-token"];
     private static readonly string[] LoopbackHosts = ["localhost", "127.0.0.1", "::1"];
     private static readonly string[] ProxyEnvVars = ["HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy", "ALL_PROXY", "all_proxy"];
 
@@ -72,179 +71,28 @@ internal static partial class AntigravityEnvironment
         return (trimmed, false);
     }
 
-    public static string? ResolveRealTokenPath(string? explicitConfigDir = null)
-    {
-        var configuredDir = !string.IsNullOrWhiteSpace(explicitConfigDir)
-            ? explicitConfigDir.Trim()
-            : Environment.GetEnvironmentVariable("ANTIGRAVITY_CONFIG_DIR")?.Trim();
-        if (!string.IsNullOrWhiteSpace(configuredDir))
-        {
-            foreach (var name in TokenFilenames)
-            {
-                var path = Path.Combine(configuredDir, name);
-                if (IsExistingFile(path)) return path;
-            }
-            return null;
-        }
-
-        var home = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
-        if (string.IsNullOrWhiteSpace(home)) return null;
-        var baseDir = Path.Combine(home, ".gemini", "antigravity-cli");
-        foreach (var name in TokenFilenames)
-        {
-            var path = Path.Combine(baseDir, name);
-            if (IsExistingFile(path)) return path;
-        }
-        return null;
-    }
-
-    public static async Task<(string IsolatedHome, string IsolatedGeminiDir)> PrepareIsolatedHomeAsync(
-        PrivateDirectory directory,
-        bool allowAiCredits,
-        CancellationToken ct,
-        string? explicitConfigDir = null,
-        bool disableSlashCommands = true)
-    {
-        var isolatedHome = directory.EnsureSubdirectory("home");
-        var isolatedGeminiDir = directory.EnsureSubdirectory("home", ".gemini", "antigravity-cli");
-
-        SyncIsolatedToken(isolatedHome, explicitConfigDir);
-        LinkMacOsKeychains(isolatedHome, explicitConfigDir);
-
-        await WriteSettingsAsync(directory, allowAiCredits, ct, disableSlashCommands);
-        return (isolatedHome, isolatedGeminiDir);
-    }
-
-    private static async Task WriteSettingsAsync(
-        PrivateDirectory directory,
-        bool allowAiCredits,
-        CancellationToken ct,
-        bool disableSlashCommands)
-    {
-        var settings = new JsonObject
-        {
-            ["agentMode"] = "",
-            ["toolPermission"] = "request-review",
-            ["enableTerminalSandbox"] = false,
-            ["disableSlashCommands"] = disableSlashCommands,
-            ["enableJsonHooks"] = false,
-            ["useG1Credits"] = allowAiCredits,
-            ["permissions"] = new JsonObject
-            {
-                ["allow"] = new JsonArray { "mcp(dotcraft/*)" },
-                ["deny"] = new JsonArray
-                {
-                    "command(*)",
-                    "read_file(*)",
-                    "write_file(*)",
-                    "read_url(*)",
-                    "execute_url(*)"
-                }
-            }
-        };
-
-        await directory.WriteAtomicAsync(
-            Path.Combine("home", ".gemini", "antigravity-cli", "settings.json"),
-            settings.ToJsonString(AntigravityJson.Pretty),
-            ct);
-    }
-
-    public static void RemoveIsolatedTokens(string directory)
-    {
-        foreach (var name in TokenFilenames)
-            File.Delete(Path.Combine(directory, "home", ".gemini", "antigravity-cli", name));
-    }
-
-    public static void SyncIsolatedToken(string isolatedHome, string? explicitConfigDir = null)
-    {
-        var realToken = ResolveRealTokenPath(explicitConfigDir);
-        if (realToken is null) return;
-
-        var isolatedGeminiDir = Path.Combine(isolatedHome, ".gemini", "antigravity-cli");
-        Directory.CreateDirectory(isolatedGeminiDir);
-        var targetName = Path.GetFileName(realToken);
-        var isolatedToken = Path.Combine(isolatedGeminiDir, targetName);
-
-        if (PathsEqual(realToken, isolatedToken)) return;
-
-        foreach (var candidateName in TokenFilenames)
-        {
-            if (string.Equals(candidateName, targetName, StringComparison.Ordinal)) continue;
-            var stale = Path.Combine(isolatedGeminiDir, candidateName);
-            TryDeleteLink(stale);
-        }
-
-        try
-        {
-            if (File.Exists(isolatedToken))
-            {
-                var info = new FileInfo(isolatedToken);
-                if (info.LinkTarget is not null && PathsEqual(info.LinkTarget, realToken))
-                    return;
-                if (info.LinkTarget is not null)
-                    info.Delete();
-                else if (FilesEqual(isolatedToken, realToken))
-                    return;
-                else
-                    File.Delete(isolatedToken);
-            }
-
-            try
-            {
-                File.CreateSymbolicLink(isolatedToken, realToken);
-            }
-            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or PlatformNotSupportedException)
-            {
-                File.Copy(realToken, isolatedToken, overwrite: true);
-            }
-        }
-        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
-        {
-        }
-    }
-
     public static Dictionary<string, string> BuildChildEnvironment(
-        string? isolatedHome,
-        IReadOnlyDictionary<string, string>? overrides = null,
-        string? explicitConfigDir = null)
+        string home,
+        IReadOnlyDictionary<string, string>? overrides = null)
     {
         var comparer = OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal;
         var env = new Dictionary<string, string>(comparer);
         foreach (DictionaryEntry entry in Environment.GetEnvironmentVariables())
         {
-            if (entry.Key is not string name || entry.Value is not string value) continue;
-            if (ShouldStripEnvironmentVariable(name)) continue;
+            if (entry.Key is not string name || entry.Value is not string value || ShouldStripEnvironmentVariable(name))
+                continue;
             env[name] = value;
         }
 
-        if (!string.IsNullOrWhiteSpace(isolatedHome))
-        {
-            env["HOME"] = isolatedHome;
-            env["USERPROFILE"] = isolatedHome;
-            if (OperatingSystem.IsWindows())
-            {
-                env.Remove("HOMEDRIVE");
-                env.Remove("HOMEPATH");
-            }
-        }
-
-        if (!env.ContainsKey("AGY_CLI_DISABLE_AUTO_UPDATE"))
-            env["AGY_CLI_DISABLE_AUTO_UPDATE"] = "true";
-
-        if (!OperatingSystem.IsWindows() && ResolveRealTokenPath(explicitConfigDir) is null)
-        {
-            env.Remove("SSH_CONNECTION");
-            env.Remove("SSH_CLIENT");
-            env.Remove("SSH_TTY");
-        }
-
+        env["HOME"] = home;
+        env["USERPROFILE"] = home;
+        env["AGY_CLI_FORCE_FILE_TOKEN_STORAGE"] = "1";
+        env["AGY_CLI_DISABLE_AUTO_UPDATE"] = "true";
         ApplyProxyEnvironment(env);
 
         if (overrides is not null)
-        {
             foreach (var (key, value) in overrides)
                 env[key] = value;
-        }
 
         return env;
     }
@@ -287,45 +135,19 @@ internal static partial class AntigravityEnvironment
             env["no_proxy"] = noProxyValue;
     }
 
+
     private static bool ShouldStripEnvironmentVariable(string name)
     {
         if (AllowedSecretLikeNames.Contains(name)) return false;
-        if (name.StartsWith("AGY_", StringComparison.OrdinalIgnoreCase)
-            || name.StartsWith("ANTIGRAVITY_", StringComparison.OrdinalIgnoreCase))
-            return false;
-        return SecretEnvRegex().IsMatch(name);
-    }
-
-    private static void LinkMacOsKeychains(string isolatedHome, string? explicitConfigDir)
-    {
-        if (!OperatingSystem.IsMacOS()) return;
-        if (!string.IsNullOrWhiteSpace(explicitConfigDir)
-            || !string.IsNullOrWhiteSpace(Environment.GetEnvironmentVariable("ANTIGRAVITY_CONFIG_DIR")))
-            return;
-
-        var realHome = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
-        if (string.IsNullOrWhiteSpace(realHome)) return;
-        var realKeychains = Path.Combine(realHome, "Library", "Keychains");
-        if (!Directory.Exists(realKeychains)) return;
-
-        var isolatedKeychains = Path.Combine(isolatedHome, "Library", "Keychains");
-        if (PathsEqual(realKeychains, isolatedKeychains)) return;
-
-        try
-        {
-            if (Directory.Exists(isolatedKeychains))
-            {
-                var info = new DirectoryInfo(isolatedKeychains);
-                if (info.LinkTarget is null) return;
-                if (PathsEqual(info.LinkTarget, realKeychains)) return;
-                info.Delete();
-            }
-            Directory.CreateDirectory(Path.GetDirectoryName(isolatedKeychains)!);
-            Directory.CreateSymbolicLink(isolatedKeychains, realKeychains);
-        }
-        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or PlatformNotSupportedException)
-        {
-        }
+        var key = name.ToUpperInvariant();
+        return key.StartsWith("AGY_", StringComparison.Ordinal)
+            || key.StartsWith("ANTIGRAVITY_", StringComparison.Ordinal)
+            || key.StartsWith("GEMINI_", StringComparison.Ordinal)
+            || key.StartsWith("GOOGLE_", StringComparison.Ordinal)
+            || key.StartsWith("CLOUDSDK_", StringComparison.Ordinal)
+            || key is "HOME" or "USERPROFILE" or "HOMEDRIVE" or "HOMEPATH" or "XDG_CONFIG_HOME"
+                or "XDG_DATA_HOME" or "XDG_STATE_HOME" or "XDG_CACHE_HOME"
+            || SecretEnvRegex().IsMatch(name);
     }
 
     private static bool IsPathLike(string value) =>
@@ -368,45 +190,6 @@ internal static partial class AntigravityEnvironment
     {
         try { return File.Exists(path); }
         catch { return false; }
-    }
-
-    private static void TryDeleteLink(string path)
-    {
-        try
-        {
-            var info = new FileInfo(path);
-            if (info.Exists && info.LinkTarget is not null)
-                info.Delete();
-        }
-        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
-        {
-        }
-    }
-
-    private static bool PathsEqual(string a, string b)
-    {
-        try
-        {
-            var fullA = Path.GetFullPath(a);
-            var fullB = Path.GetFullPath(b);
-            return string.Equals(fullA, fullB, OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal);
-        }
-        catch
-        {
-            return false;
-        }
-    }
-
-    private static bool FilesEqual(string a, string b)
-    {
-        try
-        {
-            return File.ReadAllBytes(a).AsSpan().SequenceEqual(File.ReadAllBytes(b));
-        }
-        catch
-        {
-            return false;
-        }
     }
 
     [GeneratedRegex(@"(^|_)(TOKENS?|SECRETS?|PASSWORD|PASSWD|PASSPHRASE|API_?KEY|ACCESS_?KEY|PRIVATE_?KEY|CREDENTIALS?|AUTH|WEBHOOKS?|DSN|COOKIES?)($|_)|(^|_)(DATABASE|DB|REDIS|MONGO\w*|POSTGRES\w*|MYSQL|AMQP|BROKER|CACHE)_(URL|URI)($|_)", RegexOptions.IgnoreCase)]

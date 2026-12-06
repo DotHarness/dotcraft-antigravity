@@ -1,7 +1,10 @@
+using System.Text.Json;
 using System.Text.RegularExpressions;
 using System.Threading.Channels;
 using DotCraft.Agents;
 using DotCraft.Configuration;
+using DotHarness.Acp.Rpc;
+using DotHarness.Acp.V1;
 
 namespace DotCraft.Antigravity;
 
@@ -10,7 +13,6 @@ internal sealed class AntigravityAuthStatusCache
     private static readonly TimeSpan CacheTtl = TimeSpan.FromSeconds(60);
 
     private readonly object _gate = new();
-    private readonly SemaphoreSlim _probeGate = new(1, 1);
     private ProviderAuthenticationStatus? _cached;
     private DateTimeOffset _cachedAt = DateTimeOffset.MinValue;
 
@@ -29,53 +31,27 @@ internal sealed class AntigravityAuthStatusCache
         Func<CancellationToken, Task<ProviderAuthenticationStatus>> probe,
         CancellationToken ct)
     {
-        var now = clock.GetUtcNow();
         if (!forceRefresh)
         {
             lock (_gate)
             {
-                if (_cached is { IsAuthenticated: true } && now - _cachedAt < CacheTtl)
+                if (_cached is not null && clock.GetUtcNow() - _cachedAt < CacheTtl)
                     return _cached;
             }
         }
 
-        await _probeGate.WaitAsync(ct);
-        try
+        var result = await probe(ct);
+        lock (_gate)
         {
-            if (!forceRefresh)
-            {
-                lock (_gate)
-                {
-                    if (_cached is { IsAuthenticated: true } && clock.GetUtcNow() - _cachedAt < CacheTtl)
-                        return _cached;
-                }
-            }
-
-            var result = await probe(ct);
-            lock (_gate)
-            {
-                if (result.IsAuthenticated)
-                {
-                    _cached = result;
-                    _cachedAt = clock.GetUtcNow();
-                }
-                else
-                {
-                    _cached = null;
-                    _cachedAt = DateTimeOffset.MinValue;
-                }
-            }
-            return result;
+            _cached = result.IsAuthenticated ? result : null;
+            _cachedAt = result.IsAuthenticated ? clock.GetUtcNow() : DateTimeOffset.MinValue;
         }
-        finally
-        {
-            _probeGate.Release();
-        }
+        return result;
     }
 }
 
 internal sealed partial class AntigravityAccount(
-    AntigravitySettings settings,
+    AntigravityProfile profile,
     string root,
     AntigravityModels models,
     AntigravityUsage usage,
@@ -84,7 +60,6 @@ internal sealed partial class AntigravityAccount(
     CancellationToken providerStopping,
     Func<Task> stopRuns,
     TimeProvider? clock = null,
-    string? configDirectory = null,
     AntigravityAuthStatusCache? authCache = null)
 {
     public const string LoginRequiredCode = "Antigravity.LoginRequired";
@@ -92,47 +67,57 @@ internal sealed partial class AntigravityAccount(
     private const string ProbeTimeoutCode = "Antigravity.AuthProbeTimeout";
 
     public const string LoginHint =
-        "Sign in to Antigravity from provider settings, or run `agy` (or `agy acp --login`) in your terminal, then try again.";
+        "Sign in to the DotCraft Antigravity profile from provider settings, then try again.";
 
     public const string InstallHint =
         "Antigravity CLI (`agy`) was not found. Install it from https://antigravity.google/download or set executablePath in plugin settings.";
 
+    private static readonly ProviderAuthenticationStatus Authenticated =
+        new(IsAuthenticated: true, AccountId: "agy-cli", DisplayName: "Google Antigravity");
+
     private readonly TimeProvider _clock = clock ?? TimeProvider.System;
     private readonly AntigravityAuthStatusCache _authCache = authCache ?? new AntigravityAuthStatusCache();
 
-    public Task<ProviderAuthenticationStatus> GetStatusAsync(CancellationToken ct, bool forceRefresh = false) =>
+    public async Task<ProviderAuthenticationStatus> GetStatusAsync(CancellationToken ct, bool forceRefresh = false)
+    {
+        await profile.AccountGate.WaitAsync(ct);
+        try { return await GetStatusUnderGateAsync(ct, forceRefresh); }
+        finally { profile.AccountGate.Release(); }
+    }
+
+    internal Task<ProviderAuthenticationStatus> GetStatusUnderGateAsync(CancellationToken ct, bool forceRefresh = false) =>
         _authCache.GetOrProbeAsync(forceRefresh, _clock, ProbeStatusAsync, ct);
 
     private async Task<ProviderAuthenticationStatus> ProbeStatusAsync(CancellationToken ct)
     {
-        var (executable, found) = AntigravityEnvironment.ResolveExecutable(settings.ExecutablePath);
-        if (!found)
-        {
-            return new(
-                IsAuthenticated: false,
-                FailureCode: "Antigravity.CliNotFound",
-                FailureMessage: InstallHint);
-        }
-
         using var timeout = Budget(ct, TimeSpan.FromSeconds(15));
         try
         {
-            await using var dir = new PrivateDirectory(root, "probe-");
-            var (isolatedHome, _) = await AntigravityEnvironment.PrepareIsolatedHomeAsync(
-                dir, settings.AllowAiCredits, timeout.Token, configDirectory);
-            var env = AntigravityEnvironment.BuildChildEnvironment(isolatedHome, explicitConfigDir: configDirectory);
-            await using var process = new AntigravityProcess(executable, dir.EnsureSubdirectory("work"), ["models"], env);
+            var executable = await profile.RequireExecutableAsync(timeout.Token);
+            await profile.PrepareAsync(timeout.Token);
+            await using var dir = new PrivateDirectory(root, "account-probe-");
+            await using var process = new AntigravityProcess(executable, dir.EnsureSubdirectory("work"),
+                ["models"], profile.BuildEnvironment());
             var (exitCode, stdout, stderr) = await process.ReadToExitAsync(timeout.Token);
 
             if (exitCode == 0 && models.TryUpdateFromCliOutput(stdout, _clock.GetUtcNow()))
-                return new(IsAuthenticated: true, AccountId: "agy-cli", DisplayName: "Google Antigravity");
+                return Authenticated;
 
-            if (AuthPromptRegex().IsMatch($"{stderr}\n{stdout}"))
+            var output = $"{stderr}\n{stdout}";
+            if (AntigravityLimits.IsSuspension(output))
+                return new(IsAuthenticated: false, FailureCode: AntigravityLimits.SuspendedCode,
+                    FailureMessage: AntigravityLimits.SuspendedMessage);
+
+            if (AuthPromptRegex().IsMatch(output))
                 return new(IsAuthenticated: false, FailureCode: LoginRequiredCode, FailureMessage: LoginHint);
 
             var detail = exitCode == 0 ? "no models returned" : $"CLI exit code {exitCode}";
             return new(IsAuthenticated: false, FailureCode: ProbeFailedCode,
                 FailureMessage: $"Could not check Antigravity sign-in status ({detail}).");
+        }
+        catch (ProviderAuthenticationException ex)
+        {
+            return new(IsAuthenticated: false, FailureCode: ex.Code, FailureMessage: ex.Message);
         }
         catch (InvalidOperationException ex) when (ex.Message.StartsWith("Antigravity.CliNotFound", StringComparison.Ordinal))
         {
@@ -160,54 +145,51 @@ internal sealed partial class AntigravityAccount(
         if (!string.Equals(method, "cli", StringComparison.Ordinal))
             throw new ProviderAuthenticationException("Antigravity.AuthMethod", "Unknown authentication method.");
 
-        var status = await GetStatusAsync(ct, forceRefresh: true);
-        if (status.IsAuthenticated)
-            return status;
-        if (status.FailureCode != LoginRequiredCode)
-            throw new ProviderAuthenticationException(status.FailureCode!, status.FailureMessage!);
+        using var stopping = CancellationTokenSource.CreateLinkedTokenSource(ct, backendStopping, providerStopping);
+        var token = stopping.Token;
+        await profile.AccountGate.WaitAsync(token);
+        try
+        {
+            var status = await GetStatusUnderGateAsync(token, forceRefresh: true);
+            if (status.IsAuthenticated)
+                return status;
+            if (status.FailureCode != LoginRequiredCode)
+                throw new ProviderAuthenticationException(status.FailureCode!, status.FailureMessage!);
 
-        await SignInAsync(interaction, ct);
-        limits.Clear();
-        usage.ClearCache();
-        models.Reset();
-        await stopRuns();
-
-        status = await GetStatusAsync(ct, forceRefresh: true);
-        if (!status.IsAuthenticated)
-            throw new ProviderAuthenticationException(status.FailureCode!, status.FailureMessage!);
-
-        return status;
+            await ResetAccountStateAsync();
+            await SignInAsync(interaction, token);
+            return await _authCache.GetOrProbeAsync(true, _clock, VerifySignInAsync, token);
+        }
+        finally { profile.AccountGate.Release(); }
     }
 
     private async Task SignInAsync(IProviderLoginInteraction interaction, CancellationToken ct)
     {
-        var (executable, found) = AntigravityEnvironment.ResolveExecutable(settings.ExecutablePath);
-        if (!found)
-            throw new ProviderAuthenticationException("Antigravity.CliNotFound", InstallHint);
-
-        using var stopping = CancellationTokenSource.CreateLinkedTokenSource(ct, backendStopping, providerStopping);
-        var token = stopping.Token;
-        await using var dir = new PrivateDirectory(root, "login-");
+        using var deadline = Budget(ct, TimeSpan.FromMinutes(5));
+        var token = deadline.Token;
+        var executable = await profile.RequireExecutableAsync(token);
+        await profile.PrepareAsync(token);
+        await using var dir = new PrivateDirectory(root, "account-login-");
         var work = dir.EnsureSubdirectory("work");
-
-        // Run against the user's real HOME so `agy acp --login` writes credentials into the real CLI store/keyring.
-        var overrides = new Dictionary<string, string> { ["BROWSER"] = "dotcraft-no-browser" };
-        if (!string.IsNullOrWhiteSpace(configDirectory))
-            overrides["ANTIGRAVITY_CONFIG_DIR"] = configDirectory;
-        var env = AntigravityEnvironment.BuildChildEnvironment(isolatedHome: null, overrides, configDirectory);
+        var env = profile.BuildEnvironment(new Dictionary<string, string> { ["BROWSER"] = "dotcraft-no-browser" });
 
         var urlFound = new TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously);
         void TryCaptureUrl(string rawLine)
         {
             var clean = AnsiRegex().Replace(rawLine, string.Empty);
-            var match = LinkRegex().Match(clean);
-            if (match.Success) urlFound.TrySetResult(match.Value);
+            foreach (Match match in LinkRegex().Matches(clean))
+            {
+                if (Uri.TryCreate(match.Value, UriKind.Absolute, out var url)
+                    && url.Scheme == Uri.UriSchemeHttps && url.IsDefaultPort && url.UserInfo.Length == 0
+                    && url.Host == "accounts.google.com" && url.AbsolutePath is "/o/oauth2/auth" or "/o/oauth2/v2/auth")
+                    urlFound.TrySetResult(url.AbsoluteUri);
+            }
         }
 
         AntigravityProcess process;
         try
         {
-            process = new AntigravityProcess(executable, work, ["acp", "--login"], env, onStderrLine: TryCaptureUrl);
+            process = new AntigravityProcess(executable, work, profile.AcpArguments("--login"), env, onStderrLine: TryCaptureUrl);
         }
         catch (InvalidOperationException ex) when (ex.Message.StartsWith("Antigravity.CliNotFound", StringComparison.Ordinal))
         {
@@ -217,7 +199,7 @@ internal sealed partial class AntigravityAccount(
         {
             throw new ProviderAuthenticationException(
                 "Antigravity.LoginFailed",
-                $"Could not start Antigravity CLI for sign-in: {ex.Message}");
+                "Could not start Antigravity CLI for sign-in.");
         }
 
         await using (process)
@@ -264,10 +246,7 @@ internal sealed partial class AntigravityAccount(
                     await stdoutPump;
                     if (earlyExitCode == 0)
                         return;
-                    var detail = last.Length > 0 ? last : process.StderrTail.Trim();
-                    throw new ProviderAuthenticationException(
-                        "Antigravity.LoginFailed",
-                        detail.Length > 0 ? detail : "Antigravity CLI exited before completing sign-in.");
+                    throw LoginFailure(last, process.StderrTail);
                 }
                 else
                 {
@@ -277,15 +256,15 @@ internal sealed partial class AntigravityAccount(
 
             if (url is null)
             {
-                var stderrMatch = LinkRegex().Match(AnsiRegex().Replace(process.StderrTail, string.Empty));
-                if (stderrMatch.Success) url = stderrMatch.Value;
+                TryCaptureUrl(process.StderrTail);
+                if (urlFound.Task.IsCompletedSuccessfully) url = await urlFound.Task;
             }
 
             if (url is null)
             {
                 throw new ProviderAuthenticationException(
                     "Antigravity.LoginFailed",
-                    "Antigravity CLI did not emit a sign-in URL. Run `agy` or `agy acp --login` in your terminal to sign in, then retry.");
+                    "Antigravity CLI did not emit a Google sign-in URL. Retry from provider settings.");
             }
 
             await interaction.NotifyAsync(new(
@@ -331,9 +310,13 @@ internal sealed partial class AntigravityAccount(
 
                 if (promptExited || exitTask.IsCompleted) break;
 
+                code = code.Trim();
+                if (code.Length is 0 or > 16_384 || code.Any(char.IsWhiteSpace))
+                    throw new ProviderAuthenticationException("Antigravity.LoginFailed", "Paste one complete authorization code or redirect URL.");
+
                 try
                 {
-                    await process.Input.WriteLineAsync(code.Trim().AsMemory(), token);
+                    await process.Input.WriteLineAsync(code.AsMemory(), token);
                     await process.Input.FlushAsync(token);
                 }
                 catch (Exception ex) when (ex is IOException or ObjectDisposedException)
@@ -357,13 +340,15 @@ internal sealed partial class AntigravityAccount(
             await stdoutPump;
             if (exitCode != 0)
             {
-                var detail = last.Length > 0 ? last : process.StderrTail.Trim();
-                throw new ProviderAuthenticationException(
-                    "Antigravity.LoginFailed",
-                    detail.Length > 0 ? detail : "Antigravity CLI could not complete sign-in.");
+                throw LoginFailure(last, process.StderrTail);
             }
         }
     }
+
+    private static ProviderAuthenticationException LoginFailure(string stdout, string stderr) =>
+        AntigravityLimits.IsSuspension($"{stderr}\n{stdout}")
+            ? new(AntigravityLimits.SuspendedCode, AntigravityLimits.SuspendedMessage)
+            : new("Antigravity.LoginFailed", "Antigravity CLI could not complete sign-in.");
 
     private static async Task<string?> ReadNextNonEmptyLineOrExitAsync(
         ChannelReader<string> reader,
@@ -393,30 +378,85 @@ internal sealed partial class AntigravityAccount(
         }
     }
 
+    private async Task<ProviderAuthenticationStatus> VerifySignInAsync(CancellationToken ct)
+    {
+        using var timeout = Budget(ct, TimeSpan.FromSeconds(15));
+        var token = timeout.Token;
+        try
+        {
+            var executable = await profile.RequireExecutableAsync(token);
+            await profile.PrepareAsync(token);
+            await using var dir = new PrivateDirectory(root, "account-health-");
+            await RunAccountAcpAsync(executable, dir.EnsureSubdirectory("work"), signOut: false, token);
+            return Authenticated;
+        }
+        catch (OperationCanceledException) when (!ct.IsCancellationRequested && timeout.IsCancellationRequested)
+        {
+            throw new ProviderAuthenticationException(ProbeTimeoutCode, "Timed out while verifying Antigravity sign-in.");
+        }
+    }
+
+    private async Task RunAccountAcpAsync(string executable, string work, bool signOut, CancellationToken ct)
+    {
+        await using var process = new AntigravityProcess(executable, work, profile.AcpArguments(), profile.BuildEnvironment());
+        await using var client = new AcpV1Client(
+            new AntigravityAcpTransport(process.Output, process.Input.BaseStream), new AccountAcpHandler());
+        var session = new AntigravityAcpSession(client);
+        try
+        {
+            if (!signOut)
+                await session.OpenAsync(work, [], resumeId: null, ct);
+            else if (!await session.TryLogoutAsync(ct))
+                throw new ProviderAuthenticationException(
+                    "Antigravity.LogoutUnsupported", "This Antigravity CLI does not support ACP sign-out.");
+        }
+        catch (Exception ex) when (ex is AcpRpcException or IOException or InvalidDataException or JsonException)
+        {
+            var data = (ex as AcpRpcException)?.ErrorData?.GetRawText();
+            var output = $"{process.StderrTail}\n{ex.Message}\n{data}";
+            if (AntigravityLimits.IsSuspension(output))
+                throw new ProviderAuthenticationException(AntigravityLimits.SuspendedCode, AntigravityLimits.SuspendedMessage);
+            if (!signOut && (ex is AcpRpcException { Code: -32000 } || AuthPromptRegex().IsMatch(output)))
+                throw new ProviderAuthenticationException(LoginRequiredCode, LoginHint);
+            throw signOut
+                ? new ProviderAuthenticationException("Antigravity.LogoutFailed", "Antigravity CLI could not sign out.")
+                : new ProviderAuthenticationException(ProbeFailedCode, "Could not verify Antigravity sign-in.");
+        }
+        finally
+        {
+            await process.DisposeAsync();
+        }
+    }
+
     public async Task LogoutAsync(CancellationToken ct)
     {
+        using var timeout = Budget(ct, TimeSpan.FromSeconds(30));
+        var token = timeout.Token;
+        await profile.AccountGate.WaitAsync(token);
+        try
+        {
+            var executable = await profile.RequireExecutableAsync(token);
+            await profile.PrepareAsync(token);
+            await ResetAccountStateAsync();
+            await using var dir = new PrivateDirectory(root, "account-logout-");
+            await RunAccountAcpAsync(executable, dir.EnsureSubdirectory("work"), signOut: true, token);
+
+            var status = await GetStatusUnderGateAsync(token, forceRefresh: true);
+            if (status.FailureCode == AntigravityLimits.SuspendedCode)
+                throw new ProviderAuthenticationException(AntigravityLimits.SuspendedCode, AntigravityLimits.SuspendedMessage);
+            if (status.FailureCode != LoginRequiredCode)
+                throw new ProviderAuthenticationException("Antigravity.LogoutFailed", "Could not verify that the private Antigravity profile signed out.");
+        }
+        finally { profile.AccountGate.Release(); }
+    }
+
+    private async Task ResetAccountStateAsync()
+    {
         _authCache.Clear();
+        usage.Clear();
         await stopRuns();
         limits.Clear();
-        usage.ClearCache();
         models.Reset();
-
-        var (executable, found) = AntigravityEnvironment.ResolveExecutable(settings.ExecutablePath);
-        if (!found) return;
-
-        using var timeout = Budget(ct, TimeSpan.FromSeconds(15));
-        await using var dir = new PrivateDirectory(root, "logout-");
-        var work = dir.EnsureSubdirectory("work");
-        var overrides = !string.IsNullOrWhiteSpace(configDirectory)
-            ? new Dictionary<string, string> { ["ANTIGRAVITY_CONFIG_DIR"] = configDirectory }
-            : null;
-        var env = AntigravityEnvironment.BuildChildEnvironment(isolatedHome: null, overrides, configDirectory);
-
-        await using var process = new AntigravityProcess(executable, work, ["-p", "/logout", "--output-format", "json"], env);
-        var (exitCode, _, stderr) = await process.ReadToExitAsync(timeout.Token);
-        _authCache.Clear();
-        if (exitCode != 0 && !AuthPromptRegex().IsMatch(stderr))
-            throw new InvalidOperationException("Antigravity.LogoutFailed: Antigravity CLI could not sign out.");
     }
 
     public async Task<ModelCatalogResult> FetchModelsAsync(EffectiveModelRuntime runtime, CancellationToken ct)
@@ -453,7 +493,13 @@ internal sealed partial class AntigravityAccount(
         };
     }
 
-    public Task<ProviderUsageSnapshot?> ReadUsageAsync(CancellationToken ct) => usage.ReadAsync(ct);
+    public async Task<ProviderUsageSnapshot?> ReadUsageAsync(CancellationToken ct)
+    {
+        using var stopping = CancellationTokenSource.CreateLinkedTokenSource(ct, backendStopping, providerStopping);
+        return await usage.ReadAsync(stopping.Token, token => GetStatusUnderGateAsync(token));
+    }
+
+    private sealed class AccountAcpHandler : IAcpClientHandler;
 
     private CancellationTokenSource Budget(CancellationToken ct, TimeSpan timeout)
     {
@@ -468,6 +514,6 @@ internal sealed partial class AntigravityAccount(
     [GeneratedRegex(@"\x1B\[[0-9;?]*[A-Za-z]")]
     private static partial Regex AnsiRegex();
 
-    [GeneratedRegex(@"authentication required|not authenticated|not logged in|please sign in|sign in required|unauthorized|login required", RegexOptions.IgnoreCase)]
+    [GeneratedRegex(@"authentication required|not authenticated|not logged in|please sign in|sign in required|login required", RegexOptions.IgnoreCase)]
     private static partial Regex AuthPromptRegex();
 }

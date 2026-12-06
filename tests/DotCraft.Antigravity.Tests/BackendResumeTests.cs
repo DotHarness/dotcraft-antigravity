@@ -14,24 +14,32 @@ public sealed class BackendResumeTests
     [InlineData(null)]
     [InlineData("missing")]
     [InlineData("different-id")]
+    [InlineData("legacy-checkpoint")]
     public async Task RestartResumesByIdAndOnlySendsNewInputOrReplaysAfterResumeFailure(string? failure)
     {
         await using var fixture = new BackendFixture();
         using var scope = BackendFixture.Conversation();
         var options = BackendSamplingTests.Options();
         var history = new List<ChatMessage> { new(ChatRole.User, "hello") };
-        await File.WriteAllTextAsync(Path.Combine(fixture.Root, "antigravity-oauth-token"), "fake-test-credential");
 
         var first = await fixture.Client.GetResponseAsync(history, options);
         var cold = fixture.Capture;
         var firstPid = cold.GetProperty("pid").GetInt32();
         var work = cold.GetProperty("cwd").GetString()!;
         var home = cold.GetProperty("home").GetString()!;
+        var runDirectory = Path.GetDirectoryName(work)!;
+        if (failure == "legacy-checkpoint")
+        {
+            await fixture.Backend.RetireIdleNowAsync();
+            File.Move(Path.Combine(runDirectory, AntigravitySessions.CheckpointFile),
+                Path.Combine(runDirectory, "checkpoint-v2.json"));
+        }
         await fixture.RestartAsync();
 
         Assert.False(BackendFixture.IsAlive(firstPid));
-        Assert.False(File.Exists(Path.Combine(home, ".gemini", "antigravity-cli", "antigravity-oauth-token")));
-        var nativeSession = Path.Combine(home, ".gemini", "antigravity-cli", "fake-native-session");
+        if (failure == "legacy-checkpoint")
+            Assert.False(Directory.Exists(runDirectory));
+        var nativeSession = Path.Combine(home, ".gemini", "antigravity-cli", "fake-native-sessions", first.ResponseId!);
         if (failure == "missing")
             File.Delete(nativeSession);
         if (failure == "different-id")
@@ -42,9 +50,17 @@ public sealed class BackendResumeTests
         var response = await fixture.Client.GetResponseAsync(history, options);
 
         Assert.Equal(ChatFinishReason.Stop, response.FinishReason);
-        var resume = Assert.Single(fixture.Files("session-*.json"), c => c.GetProperty("resume").GetString() == first.ResponseId);
-        Assert.Equal(work, resume.GetProperty("cwd").GetString());
-        Assert.Equal(1, resume.GetProperty("mcpServerCount").GetInt32());
+        var attempts = fixture.Files("session-*.json").Where(c => c.GetProperty("resume").GetString() == first.ResponseId);
+        if (failure == "legacy-checkpoint")
+        {
+            Assert.Empty(attempts);
+        }
+        else
+        {
+            var resume = Assert.Single(attempts);
+            Assert.Equal(work, resume.GetProperty("cwd").GetString());
+            Assert.Equal(1, resume.GetProperty("mcpServerCount").GetInt32());
+        }
         var next = Assert.Single(SubsequentCaptures(fixture, firstPid));
         if (failure is null)
         {
@@ -56,6 +72,39 @@ public sealed class BackendResumeTests
             Assert.NotEqual(first.ResponseId, response.ResponseId);
             Assert.Null(next.GetProperty("resume").GetString());
             Assert.Contains("Conversation history", Input(next));
+        }
+    }
+
+    [Fact]
+    public async Task SharedProfileKeepsConversationsInSeparateWorkDirectoriesAndResumesBoth()
+    {
+        await using var fixture = new BackendFixture();
+        var ids = new Dictionary<string, string>();
+        var histories = new Dictionary<string, List<ChatMessage>>();
+        foreach (var thread in new[] { "one", "two" })
+        {
+            using var scope = BackendFixture.Conversation(thread: thread);
+            var history = new List<ChatMessage> { new(ChatRole.User, $"first in {thread}") };
+            var first = await fixture.Client.GetResponseAsync(history);
+            ids[thread] = Assert.IsType<string>(first.ResponseId);
+            history.AddRange(first.Messages);
+            history.Add(new(ChatRole.User, $"next in {thread}"));
+            histories[thread] = history;
+        }
+
+        var coldRuns = fixture.Files("capture-*.json");
+        Assert.Single(coldRuns.Select(run => run.GetProperty("home").GetString()).Distinct());
+        Assert.Equal(2, coldRuns.Select(run => run.GetProperty("cwd").GetString()).Distinct().Count());
+
+        await fixture.RestartAsync();
+
+        foreach (var (thread, id) in ids)
+        {
+            using var scope = BackendFixture.Conversation(thread: thread);
+            var resumed = await fixture.Client.GetResponseAsync(histories[thread]);
+            Assert.Equal(id, resumed.ResponseId);
+            var capture = Assert.Single(fixture.Files("capture-*.json"), run => run.GetProperty("resume").GetString() == id);
+            Assert.Equal($"next in {thread}", Input(capture));
         }
     }
 

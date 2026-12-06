@@ -11,9 +11,13 @@ public sealed class Plugin : IDotCraftPlugin
         cancellationToken.ThrowIfCancellationRequested();
         var settings = AntigravitySettings.Read(context.Settings);
         var root = AntigravitySessions.WorkspaceRoot(context.DataRoot, context.WorkspaceRoot);
-        var backend = new AntigravityBackend(settings, root, context.Lifetime.Stopping);
+        var backend = new AntigravityProviders(settings, root, context.Lifetime.Stopping);
         context.Lifetime.OwnAsync(backend);
-        context.Lifetime.Run(backend.SuperviseAsync);
+        context.Lifetime.Run(_ =>
+        {
+            PrivateDirectory.RetireLegacyTransientDirectories(root, TimeProvider.System.GetUtcNow());
+            return new AntigravitySessions(root, TimeProvider.System).PruneAsync(clear: true, sweepOrphans: true);
+        });
         context.Contributions.Add<IModelBackendSource>(backend);
         context.Contributions.Add<ITurnLifecycleContributor>(backend);
         return ValueTask.CompletedTask;
@@ -24,7 +28,8 @@ internal sealed record AntigravitySettings(
     string ExecutablePath = "agy",
     int IdleTimeoutSeconds = 900,
     bool AllowAiCredits = false,
-    int RequestTimeoutSeconds = 300)
+    int RequestTimeoutSeconds = 300,
+    bool ShowQuota = false)
 {
     public static AntigravitySettings Read(JsonElement json)
     {
@@ -35,11 +40,12 @@ internal sealed record AntigravitySettings(
         var idle = ReadInt(json, "idleTimeoutSeconds", 900);
         var credits = ReadBool(json, "allowAiCredits", false);
         var timeout = ReadInt(json, "requestTimeoutSeconds", 300);
+        var showQuota = ReadBool(json, "showQuota", false);
 
         if (string.IsNullOrWhiteSpace(executable) || idle is < 10 or > 3600 || timeout is < 30 or > 1800)
             throw new ArgumentException("Antigravity.InvalidSettings: executablePath, idleTimeoutSeconds, or requestTimeoutSeconds is invalid.");
 
-        return new(executable.Trim(), idle, credits, timeout);
+        return new(executable.Trim(), idle, credits, timeout, showQuota);
     }
 
     private static string ReadString(JsonElement json, string name, string fallback) =>

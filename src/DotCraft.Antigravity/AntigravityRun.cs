@@ -16,7 +16,8 @@ internal sealed class AntigravityRun : IAsyncDisposable, IAcpClientHandler
 
     private readonly AntigravitySettings _settings;
     private readonly AntigravityLimits _limits;
-    private readonly string? _configDirectory;
+    private readonly AntigravityProfile _profile;
+    private readonly string _logPath;
     private readonly string? _resumeId;
     private readonly TimeSpan _toolBatchWindow;
     private readonly TimeProvider _clock;
@@ -24,8 +25,6 @@ internal sealed class AntigravityRun : IAsyncDisposable, IAcpClientHandler
     private readonly object _state = new();
 
     private PrivateDirectory? _directory;
-    private string _geminiDir = "";
-    private string _home = "";
     private AntigravityMcpServer? _mcp;
     private AntigravityProcess? _process;
     private AcpV1Client? _client;
@@ -59,8 +58,8 @@ internal sealed class AntigravityRun : IAsyncDisposable, IAcpClientHandler
 
     public AntigravityRun(
         AntigravitySettings settings, string root, AntigravityLimits limits, AntigravityRequest request,
-        CancellationToken stopping, ProviderConversationIdentity? identity, TimeProvider clock, PrivateDirectory? existingDirectory = null,
-        string? resumeConversationId = null, string? configDirectory = null, TimeSpan? toolBatchWindow = null)
+        CancellationToken stopping, ProviderConversationIdentity? identity, TimeProvider clock, AntigravityProfile profile,
+        PrivateDirectory? existingDirectory = null, string? resumeConversationId = null, TimeSpan? toolBatchWindow = null)
     {
         _settings = settings;
         _limits = limits;
@@ -70,20 +69,18 @@ internal sealed class AntigravityRun : IAsyncDisposable, IAcpClientHandler
         _resumeId = resumeConversationId;
         _stopping = CancellationTokenSource.CreateLinkedTokenSource(stopping);
         _directory = existingDirectory ?? PrivateDirectory.CreateRun(root);
-        _configDirectory = configDirectory;
+        _profile = profile;
+        _logPath = Path.Combine(_directory.Path, $"cli-{Guid.NewGuid():N}.log");
         _toolBatchWindow = toolBatchWindow ?? DefaultToolBatchWindow;
     }
 
     public async Task StartAsync(AIContent[]? input, CancellationToken ct)
     {
         var directory = _directory!;
-        var (exe, found) = AntigravityEnvironment.ResolveExecutable(_settings.ExecutablePath);
-        if (!found)
-            throw new InvalidOperationException($"Antigravity.CliNotFound: {AntigravityAccount.InstallHint}");
+        var exe = await _profile.RequireExecutableAsync(ct);
 
         input ??= await _request.BuildColdInputAsync(directory, ct);
-        (_home, _geminiDir) = await AntigravityEnvironment.PrepareIsolatedHomeAsync(
-            directory, _settings.AllowAiCredits, ct, _configDirectory);
+        await _profile.PrepareAsync(ct);
         var work = directory.EnsureSubdirectory("work");
         var relayPath = Path.Combine("work", ".agents", "agents", AntigravityRequest.RelayAgentName, "agent.md");
         await directory.WriteAsync(relayPath, _request.BuildRelayMarkdown(), ct);
@@ -94,10 +91,8 @@ internal sealed class AntigravityRun : IAsyncDisposable, IAcpClientHandler
             await _mcp.StartAsync(ct);
         }
 
-        var env = AntigravityEnvironment.BuildChildEnvironment(_home, explicitConfigDir: _configDirectory);
-        env.Remove("ANTIGRAVITY_CONFIG_DIR");
-        string[] args = ["acp", "--process-per-session", "--agent", AntigravityRequest.RelayAgentName];
-        _process = new(exe, work, args, env, pidFileDirectory: directory.Path);
+        var args = _profile.AcpArguments("--process-per-session", "--log-file", _logPath, "--agent", AntigravityRequest.RelayAgentName);
+        _process = new(exe, work, args, _profile.BuildEnvironment(), pidFileDirectory: directory.Path);
         _client = new AcpV1Client(
             new AntigravityAcpTransport(_process.Output, _process.Input.BaseStream),
             this,
@@ -171,12 +166,12 @@ internal sealed class AntigravityRun : IAsyncDisposable, IAcpClientHandler
                 ThrowIfFailedLocked();
                 if (!IsWaiting || _turn != pending) return ResumeOutcome.Incompatible;
                 BeginSampleLocked(request, identity);
+                StartWatchdogLocked();
                 if (guidance is not null)
                 {
                     superseded = pending.Reply;
                     SendPromptLocked(pending, guidance);
                 }
-                StartWatchdogLocked();
             }
 
             if (superseded is not null)
@@ -198,7 +193,6 @@ internal sealed class AntigravityRun : IAsyncDisposable, IAcpClientHandler
 
         var blocks = _session!.EncodePrompt(next);
         await SelectModelAsync(request, ct);
-        AntigravityEnvironment.SyncIsolatedToken(_home, _configDirectory);
         lock (_state)
         {
             ThrowIfFailedLocked();
@@ -348,9 +342,9 @@ internal sealed class AntigravityRun : IAsyncDisposable, IAcpClientHandler
 
     private void StartPromptLocked(ContentBlock[] blocks)
     {
-        _turn = new(_request, new(_geminiDir, _session!.Id));
-        SendPromptLocked(_turn, blocks);
+        _turn = new(_request, new(_profile.CliDirectory, _session!.Id));
         StartWatchdogLocked();
+        SendPromptLocked(_turn, blocks);
     }
 
     private void SendPromptLocked(PromptTurn turn, ContentBlock[] blocks)
@@ -379,10 +373,10 @@ internal sealed class AntigravityRun : IAsyncDisposable, IAcpClientHandler
                         ? $"The built-in tool '{blocked[0]}' is disabled"
                         : $"The built-in tools {string.Join(", ", blocked.Select(name => $"'{name}'"))} are disabled";
                     blocked.Clear();
+                    StartWatchdogLocked();
                     SendPromptLocked(turn, [ContentBlock.FromText(
                         $"{summary} by the DotCraft relay (this is not a user denial of the task or target). " +
                         "Continue using only the declared dotcraft MCP tools, or answer directly if no tool is needed.")]);
-                    StartWatchdogLocked();
                     return;
                 }
                 var finish = reason == StopReason.EndTurn || reason == StopReason.Refusal
@@ -583,28 +577,31 @@ internal sealed class AntigravityRun : IAsyncDisposable, IAcpClientHandler
     {
         StopWatchdogLocked();
         _watchdog = CancellationTokenSource.CreateLinkedTokenSource(_stopping.Token);
-        _ = WatchAsync(_watchdog.Token);
+        var logStart = 0L;
+        try
+        {
+            var log = new FileInfo(_logPath);
+            if (log.Exists) logStart = log.Length;
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { }
+        _ = WatchAsync(logStart, _watchdog.Token);
     }
 
-    private async Task WatchAsync(CancellationToken ct)
+    private async Task WatchAsync(long logStart, CancellationToken ct)
     {
         var started = _clock.GetTimestamp();
-        var logStart = _clock.GetUtcNow();
         try
         {
             using var timer = new PeriodicTimer(TimeSpan.FromMilliseconds(300), _clock);
             while (await timer.WaitForNextTickAsync(ct))
             {
                 var elapsed = _clock.GetElapsedTime(started);
-                var quota = elapsed >= TimeSpan.FromSeconds(1) ? AntigravityLimits.CheckEarlyQuotaLog(_geminiDir, logStart) : null;
-                var failure = quota is not null ? _limits.ClassifyAndRecordError(quota)
-                    : elapsed >= TimeSpan.FromSeconds(_settings.RequestTimeoutSeconds)
-                        ? new TimeoutException($"Antigravity.Timeout: The CLI produced no model output or tool activity in {_settings.RequestTimeoutSeconds}s.")
-                        : null;
-                if (failure is null) continue;
+                var quota = elapsed >= TimeSpan.FromSeconds(1) ? AntigravityLimits.CheckEarlyQuotaLog(_logPath, logStart) : null;
+                if (quota is null && elapsed < TimeSpan.FromSeconds(_settings.RequestTimeoutSeconds)) continue;
                 lock (_state)
                     if (!ct.IsCancellationRequested)
-                        FailLocked(failure);
+                        FailLocked(quota is not null ? _limits.ClassifyAndRecordError(quota)
+                            : new TimeoutException($"Antigravity.Timeout: The CLI produced no model output or tool activity in {_settings.RequestTimeoutSeconds}s."));
                 return;
             }
         }
@@ -675,6 +672,8 @@ internal sealed class AntigravityRun : IAsyncDisposable, IAcpClientHandler
 
         if (_process is not null) await _process.DisposeAsync();
         if (_client is not null) await _client.DisposeAsync();
+        try { File.Delete(_logPath); }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { }
         await _stopping.CancelAsync();
         if (_mcp is not null) await _mcp.DisposeAsync();
         var directory = Interlocked.Exchange(ref _directory, null);

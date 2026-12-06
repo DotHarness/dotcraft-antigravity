@@ -5,7 +5,7 @@ using System.Text.Json.Nodes;
 using ModelContextProtocol.Client;
 using ModelContextProtocol.Protocol;
 
-internal sealed partial class FakeAcp(string[] args, string root, string cwd)
+internal sealed partial class FakeAcp(string[] args, string root, string cwd, Func<bool> isAuthenticated, Func<Task> logout)
 {
     private readonly object _output = new();
     private readonly ConcurrentDictionary<string, TaskCompletionSource<string?>> _permissions = new();
@@ -49,12 +49,23 @@ internal sealed partial class FakeAcp(string[] args, string root, string cwd)
                                 mcpCapabilities = new { http = true },
                                 promptCapabilities = new { image = true, audio = false },
                                 loadSession = true,
+                                auth = File.Exists(Path.Combine(root, "fake-no-logout")) ? null : new { logout = new { } },
                                 sessionCapabilities = new { resume = new { }, close = new { } }
                             }
                         });
                         break;
+                    case "logout":
+                        await logout();
+                        Save($"logout-{_pid}.json", new { pid = _pid });
+                        Reply(id, new { });
+                        break;
                     case "session/new":
                     case "session/resume":
+                        if (!isAuthenticated() || File.Exists(Path.Combine(root, "fake-acp-auth-rejected")))
+                        {
+                            Error(id, -32000, "Authentication required");
+                            break;
+                        }
                         await OpenAsync(id, input!);
                         break;
                     case "session/set_config_option":
@@ -115,7 +126,8 @@ internal sealed partial class FakeAcp(string[] args, string root, string cwd)
         _conversation = _resume ?? $"conv-{_pid}";
         if (_modelVariants)
             _model = "gemini-4-neon-medium";
-        var nativeSession = Path.Combine(GeminiDir, "fake-native-session");
+        var nativeDirectory = Path.Combine(GeminiDir, "fake-native-sessions");
+        var nativeSession = Path.Combine(nativeDirectory, _conversation);
         var sources = input["mcpServers"]?.AsArray();
         _serverCount = sources?.Count ?? 0;
         Save($"session-{_pid}.json", new { pid = _pid, resume = _resume, cwd, mcpServerCount = _serverCount });
@@ -132,7 +144,7 @@ internal sealed partial class FakeAcp(string[] args, string root, string cwd)
         var mismatch = _resume is not null && File.Exists(Path.Combine(root, "fake-resume-new-id"));
         if (mismatch)
             _conversation = $"conv-{_pid}";
-        Directory.CreateDirectory(GeminiDir);
+        Directory.CreateDirectory(nativeDirectory);
         if (_resume is null)
             File.WriteAllText(nativeSession, _conversation);
 
@@ -256,11 +268,15 @@ internal sealed partial class FakeAcp(string[] args, string root, string cwd)
             }
             if (text.Contains("early-log-quota", StringComparison.Ordinal))
             {
-                var logDir = Path.Combine(GeminiDir, "log");
-                Directory.CreateDirectory(logDir);
-                await File.WriteAllTextAsync(Path.Combine(logDir, "cli-1.log"),
+                var logPath = args[Array.IndexOf(args, "--log-file") + 1];
+                await File.AppendAllTextAsync(logPath,
                     "WARN RESOURCE_EXHAUSTED (Individual quota reached. Resets in 1h 20m.), retrying in 15s\n");
                 await Task.Delay(Timeout.InfiniteTimeSpan, prompt.Stop.Token);
+                return;
+            }
+            if (text.Contains("suspension-error", StringComparison.Ordinal))
+            {
+                Fail(prompt, "403 PERMISSION_DENIED: This service has been disabled in this account for violation of Terms of Service.");
                 return;
             }
             if (text.Contains("quota-error", StringComparison.Ordinal))

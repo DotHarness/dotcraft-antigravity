@@ -1,11 +1,10 @@
 import type { DesktopPluginComposerSurfaceContext, DesktopPluginHost } from '@dotcraft/plugin'
 
 const BACKEND_ID = 'antigravity'
-const REFRESH_INTERVAL_MS = 10 * 60_000
 
 export interface AntigravityUsage {
   readonly soonestResetAtMs: number | null
-  readonly limitReachedKind: string | null
+  readonly limitReachedKind: string
   readonly validationUrl: string | null
 }
 
@@ -18,61 +17,35 @@ export interface UsageFeed {
   watch(providerId: string, listener: () => void): () => void
 }
 
-interface RawUsageResult {
-  available?: boolean
-  limitReachedKind?: string | null
-  primary?: { resetAt: string } | null
-  values?: Record<string, number> | null
-  labels?: Record<string, string> | null
-}
-
-function parseUsageResult(result: RawUsageResult): AntigravityUsage | null {
-  if (!result.available) return null
-  const values = result.values ?? {}
-  const labels = result.labels ?? {}
-  const order = (labels.pool_order ?? '')
-    .split(',')
-    .map((item) => item.trim())
-    .filter(Boolean)
-
-  const resetTimes: number[] = []
-  for (const key of order) {
-    const resetEpoch = values[`pool.${key}.reset_epoch_ms`]
-    if (typeof resetEpoch === 'number' && Number.isFinite(resetEpoch)) resetTimes.push(resetEpoch)
-  }
-
-  if (resetTimes.length === 0 && result.primary) {
-    const resetMs = Date.parse(result.primary.resetAt)
-    if (Number.isFinite(resetMs)) resetTimes.push(resetMs)
-  }
-
-  const validationUrl = typeof labels.validation_url === 'string' && labels.validation_url.startsWith('https://accounts.google.com/')
-    ? labels.validation_url
-    : null
-
-  return {
-    soonestResetAtMs: resetTimes.length > 0 ? Math.min(...resetTimes) : null,
-    limitReachedKind: result.limitReachedKind ?? null,
-    validationUrl
-  }
-}
-
 export function startUsageFeed(host: DesktopPluginHost): UsageFeed & { dispose(): void } {
   const usage = new Map<string, AntigravityUsage | null>()
   const listeners = new Map<string, Set<() => void>>()
-  const pending = new Set<string>()
+  const pending = new Map<string, boolean>()
 
   async function refresh(providerId: string): Promise<void> {
-    if (pending.has(providerId)) return
-    pending.add(providerId)
+    if (pending.has(providerId)) {
+      pending.set(providerId, true)
+      return
+    }
+    pending.set(providerId, false)
     try {
-      const result = await host.appServer.request('provider/auth/usage', { providerId }, 30_000) as RawUsageResult
-      usage.set(providerId, parseUsageResult(result))
+      const result = await host.appServer.request('provider/auth/usage', { providerId }, 30_000)
+      const resetAtMs = result.values?.reset_epoch_ms
+      const validationUrl = result.labels?.validation_url
+      usage.set(providerId, result.available && result.limitReachedKind ? {
+        soonestResetAtMs: typeof resetAtMs === 'number' && Number.isFinite(resetAtMs) ? resetAtMs : null,
+        limitReachedKind: result.limitReachedKind,
+        validationUrl: typeof validationUrl === 'string' && validationUrl.startsWith('https://accounts.google.com/')
+          ? validationUrl
+          : null
+      } : null)
       for (const listener of listeners.get(providerId) ?? []) listener()
     } catch {
       return
     } finally {
+      const refreshAgain = pending.get(providerId)
       pending.delete(providerId)
+      if (refreshAgain && listeners.has(providerId)) void refresh(providerId)
     }
   }
 
@@ -83,7 +56,6 @@ export function startUsageFeed(host: DesktopPluginHost): UsageFeed & { dispose()
     host.appServer.onNotification('turn/completed', refreshWatched),
     host.appServer.onNotification('turn/failed', refreshWatched)
   ]
-  const timer = setInterval(refreshWatched, REFRESH_INTERVAL_MS)
 
   return {
     get: (providerId) => usage.get(providerId) ?? null,
@@ -98,7 +70,6 @@ export function startUsageFeed(host: DesktopPluginHost): UsageFeed & { dispose()
       }
     },
     dispose() {
-      clearInterval(timer)
       for (const stop of stops) stop()
       listeners.clear()
     }

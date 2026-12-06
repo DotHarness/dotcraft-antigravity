@@ -22,12 +22,7 @@ internal sealed class AntigravityAcpSession(AcpV1Client client)
 
     public async Task OpenAsync(string workingDirectory, McpServer[] servers, string? resumeId, CancellationToken ct)
     {
-        var init = await client.InitializeAsync(new InitializeRequest
-        {
-            ProtocolVersion = 1,
-            ClientCapabilities = new ClientCapabilities(),
-            ClientInfo = new Implementation { Name = "dotcraft", Version = ClientVersion }
-        }, ct);
+        var init = await InitializeAsync(ct);
         var capabilities = init.AgentCapabilities.GetValueOrDefault();
         _promptCapabilities = capabilities?.PromptCapabilities.GetValueOrDefault();
         if (servers.Length > 0 && capabilities?.McpCapabilities.GetValueOrDefault()?.Http.GetValueOrDefault() != true)
@@ -77,6 +72,24 @@ internal sealed class AntigravityAcpSession(AcpV1Client client)
             _config = created.ConfigOptions.GetValueOrDefault() ?? [];
         }
     }
+
+    public async Task<bool> TryLogoutAsync(CancellationToken ct)
+    {
+        var init = await InitializeAsync(ct);
+        if (init.AgentCapabilities.GetValueOrDefault()?.Auth.GetValueOrDefault()?.Logout.GetValueOrDefault() is null)
+            return false;
+
+        await client.Agent.LogoutAsync(new LogoutRequest(), ct);
+        return true;
+    }
+
+    private Task<InitializeResponse> InitializeAsync(CancellationToken ct) =>
+        client.InitializeAsync(new InitializeRequest
+        {
+            ProtocolVersion = 1,
+            ClientCapabilities = new ClientCapabilities(),
+            ClientInfo = new Implementation { Name = "dotcraft", Version = ClientVersion }
+        }, ct);
 
     public async Task SelectModelAsync(AntigravityRequest request, CancellationToken ct)
     {

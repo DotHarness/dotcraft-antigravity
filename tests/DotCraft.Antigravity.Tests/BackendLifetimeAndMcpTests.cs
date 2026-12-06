@@ -28,27 +28,49 @@ public sealed class BackendLifetimeAndMcpTests
 
         Assert.False(BackendFixture.IsAlive(Assert.Single(fixture.ChatPids)));
         Assert.Empty(Directory.GetDirectories(fixture.Root, "run-*"));
+    }
 
-        var staleRoot = Path.Combine(fixture.Root, "stale-sweep");
-        var staleRun = PrivateDirectory.Create(Path.Combine(staleRoot, "run-orphan"));
-        using var sleeper = System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo(BackendFixture.Executable)
-        {
-            Arguments = "acp --process-per-session",
-            WorkingDirectory = staleRun,
-            RedirectStandardInput = true,
-            RedirectStandardOutput = true,
-            RedirectStandardError = true,
-            UseShellExecute = false,
-            CreateNoWindow = true
-        })!;
-        await File.WriteAllTextAsync(
-            Path.Combine(staleRun, AntigravityProcess.PidFileName),
-            $"{sleeper.Id}:{sleeper.StartTime.ToUniversalTime().Ticks}");
+    [Fact]
+    public async Task StartupPruningReapsOrphanWorkerWithoutTouchingActiveRun()
+    {
+        await using var root = new PrivateDirectory(Path.GetTempPath(), "dotcraft-agy-orphan-test-");
+        await using var active = PrivateDirectory.CreateRun(root.Path);
+        await using var stale = PrivateDirectory.CreateRun(root.Path);
+        await using var sleeper = new AntigravityProcess(
+            BackendFixture.Executable, stale.EnsureSubdirectory("work"), ["acp", "--process-per-session"],
+            AntigravityEnvironment.BuildChildEnvironment(Path.Combine(root.Path, "cli-profile")), pidFileDirectory: stale.Path);
+        stale.ReleaseRun();
 
-        PrivateDirectory.SweepStale(staleRoot, "run-");
+        await new AntigravitySessions(root.Path, TimeProvider.System).PruneAsync(sweepOrphans: true);
 
         Assert.True(sleeper.HasExited);
-        Assert.False(Directory.Exists(staleRun));
+        Assert.False(Directory.Exists(stale.Path));
+        Assert.True(Directory.Exists(active.Path));
+    }
+
+    [Fact]
+    public async Task LegacyTransientCleanupLeavesRecentAndUnrecognizedDirectoriesUntouched()
+    {
+        await using var root = new PrivateDirectory(Path.GetTempPath(), "dotcraft-agy-cleanup-test-");
+        var now = DateTimeOffset.UtcNow;
+        var oldProbe = Directory.CreateDirectory(Path.Combine(root.Path, $"probe-{Guid.NewGuid():N}"));
+        var oldUsage = Directory.CreateDirectory(Path.Combine(root.Path, $"usage-{Guid.NewGuid():N}"));
+        var recent = Directory.CreateDirectory(Path.Combine(root.Path, $"probe-{Guid.NewGuid():N}"));
+        var unrecognized = Directory.CreateDirectory(Path.Combine(root.Path, "usage-user-files"));
+        var target = Directory.CreateDirectory(Path.Combine(root.Path, "external-content"));
+        var sentinel = Path.Combine(target.FullName, "untouched");
+        await File.WriteAllTextAsync(sentinel, "fixture");
+        if (!OperatingSystem.IsWindows())
+            Directory.CreateSymbolicLink(Path.Combine(oldProbe.FullName, "linked"), target.FullName);
+        oldProbe.LastWriteTimeUtc = oldUsage.LastWriteTimeUtc = unrecognized.LastWriteTimeUtc = now.UtcDateTime.AddDays(-2);
+
+        PrivateDirectory.RetireLegacyTransientDirectories(root.Path, now);
+
+        Assert.False(Directory.Exists(oldProbe.FullName));
+        Assert.False(Directory.Exists(oldUsage.FullName));
+        Assert.True(Directory.Exists(recent.FullName));
+        Assert.True(Directory.Exists(unrecognized.FullName));
+        Assert.True(File.Exists(sentinel));
     }
 
     [Fact]
@@ -72,16 +94,31 @@ public sealed class BackendLifetimeAndMcpTests
     }
 
     [Fact]
-    public async Task UserEchoAloneDoesNotDisarmTheStartupWatchdog()
+    public async Task WatchdogIgnoresUserEchoAndQuotaEvidenceOutsideTheCurrentPrompt()
     {
         var clock = new WatchdogClock();
         await using var fixture = new BackendFixture(clock: clock);
+        using var scope = BackendFixture.Conversation();
+        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(30));
+        var history = new List<ChatMessage> { new(ChatRole.User, "hello") };
+        var first = await fixture.Client.GetResponseAsync(history, cancellationToken: deadline.Token);
+        var capture = fixture.Capture;
+        var args = capture.GetProperty("args").EnumerateArray().Select(arg => arg.GetString()).ToArray();
+        var logFlag = Array.IndexOf(args, "--log-file");
+        Assert.True(logFlag >= 0);
+        const string quota = "WARN RESOURCE_EXHAUSTED (Individual quota reached. Resets in 1h 20m.)\n";
+        await File.AppendAllTextAsync(args[logFlag + 1]!, quota, deadline.Token);
+
         var pipeName = $"agy-test-{Guid.NewGuid():N}";
         using var echoed = new NamedPipeServerStream(pipeName, PipeDirection.In, 1, PipeTransmissionMode.Byte, PipeOptions.Asynchronous);
-        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(30));
-        var response = fixture.Client.GetResponseAsync([new(ChatRole.User, $"echo-only {pipeName}")], cancellationToken: deadline.Token);
+        history.AddRange(first.Messages);
+        history.Add(new(ChatRole.User, $"echo-only {pipeName}"));
+        var response = fixture.Client.GetResponseAsync(history, cancellationToken: deadline.Token);
 
         await echoed.WaitForConnectionAsync(deadline.Token);
+        var home = capture.GetProperty("home").GetString()!;
+        var sharedLogDirectory = Directory.CreateDirectory(Path.Combine(home, ".gemini", "antigravity-cli", "log"));
+        await File.WriteAllTextAsync(Path.Combine(sharedLogDirectory.FullName, "cli-unrelated.log"), quota, deadline.Token);
         clock.Advance(TimeSpan.FromSeconds(31));
 
         var error = await Assert.ThrowsAsync<TimeoutException>(() => response);

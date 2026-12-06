@@ -28,8 +28,9 @@ internal sealed class PrivateDirectory : IAsyncDisposable
     {
         try
         {
-            if (new DirectoryInfo(path).LinkTarget is not null) return null;
-            return new PrivateDirectory(path, File.Open(System.IO.Path.Combine(path, RunLease), FileMode.Open, FileAccess.ReadWrite, FileShare.None));
+            var lease = new FileInfo(System.IO.Path.Combine(path, RunLease));
+            if (IsLink(new DirectoryInfo(path)) || IsLink(lease)) return null;
+            return new PrivateDirectory(path, lease.Open(FileMode.Open, FileAccess.ReadWrite, FileShare.None));
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
         {
@@ -90,15 +91,24 @@ internal sealed class PrivateDirectory : IAsyncDisposable
         File.Move(temp, full, overwrite: true);
     }
 
-    public static void SweepStale(string root, string prefix = "run-")
+    public static void RetireLegacyTransientDirectories(string root, DateTimeOffset now)
     {
-        if (!Directory.Exists(root)) return;
-        foreach (var dir in Directory.EnumerateDirectories(root, prefix + "*"))
+        var parent = new DirectoryInfo(root);
+        if (!parent.Exists || IsLink(parent)) return;
+        var cutoff = now.UtcDateTime.AddDays(-1);
+        foreach (var directory in parent.EnumerateDirectories())
         {
-            AntigravityProcess.TryReapRecordedProcess(dir);
-            TryDeleteTree(dir);
+            if ((HasGeneratedName(directory.Name, "usage-") || HasGeneratedName(directory.Name, "probe-"))
+                && !IsLink(directory) && directory.LastWriteTimeUtc < cutoff)
+                TryDeleteTree(directory.FullName);
         }
     }
+
+    public static bool HasGeneratedName(string name, string prefix) =>
+        name.Length == prefix.Length + 32 && name.StartsWith(prefix, StringComparison.Ordinal)
+        && Guid.TryParseExact(name.AsSpan(prefix.Length), "N", out _);
+
+    public static bool IsLink(FileSystemInfo entry) => (entry.Attributes & FileAttributes.ReparsePoint) != 0;
 
     public async ValueTask DisposeAsync()
     {
@@ -125,12 +135,11 @@ internal sealed class PrivateDirectory : IAsyncDisposable
         }
     }
 
-    // Never follow symlinks during recursive removal so a linked credential or keychain stays untouched.
     private static void DeleteTreeSafely(string directory)
     {
         if (!Directory.Exists(directory)) return;
         var dirInfo = new DirectoryInfo(directory);
-        if (dirInfo.LinkTarget is not null)
+        if (IsLink(dirInfo))
         {
             dirInfo.Delete();
             return;
@@ -138,7 +147,7 @@ internal sealed class PrivateDirectory : IAsyncDisposable
 
         foreach (var entry in dirInfo.EnumerateFileSystemInfos())
         {
-            if (entry.LinkTarget is not null)
+            if (IsLink(entry))
             {
                 entry.Delete();
                 continue;

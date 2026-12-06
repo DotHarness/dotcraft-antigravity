@@ -18,7 +18,7 @@ internal sealed record AntigravityCheckpoint(
 
 internal sealed class AntigravitySessions(string root, TimeProvider clock)
 {
-    internal const string CheckpointFile = "checkpoint-v2.json";
+    internal const string CheckpointFile = "checkpoint-v3.json";
     private const int MaxShelvedSessions = 64;
     private static readonly TimeSpan Lifetime = TimeSpan.FromDays(7);
 
@@ -32,7 +32,6 @@ internal sealed class AntigravitySessions(string root, TimeProvider clock)
     {
         try
         {
-            AntigravityEnvironment.RemoveIsolatedTokens(directory.Path);
             var saved = new SavedAntigravitySession(key, clock.GetUtcNow(), checkpoint);
             var json = JsonSerializer.Serialize(saved, AntigravitySessionJson.Default.SavedAntigravitySession);
             await directory.WriteAtomicAsync(CheckpointFile, json, CancellationToken.None);
@@ -88,7 +87,7 @@ internal sealed class AntigravitySessions(string root, TimeProvider clock)
                 continue;
             }
 
-            if (sweepOrphans)
+            if (sweepOrphans && !PrivateDirectory.IsLink(new FileInfo(Path.Combine(path, AntigravityProcess.PidFileName))))
                 AntigravityProcess.TryReapRecordedProcess(path);
             try { File.Delete(Path.Combine(path, CheckpointFile)); }
             catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { }
@@ -96,12 +95,24 @@ internal sealed class AntigravitySessions(string root, TimeProvider clock)
         }
     }
 
-    private IEnumerable<string> Candidates(bool includeOrphans = false) =>
-        Directory.EnumerateDirectories(root, "run-*")
-            .Select(path => (Path: path, Checkpoint: new FileInfo(Path.Combine(path, CheckpointFile))))
-            .Where(entry => includeOrphans || entry.Checkpoint.Exists)
-            .OrderByDescending(entry => entry.Checkpoint.LastWriteTimeUtc)
+    private IEnumerable<string> Candidates(bool includeOrphans = false)
+    {
+        var parent = new DirectoryInfo(root);
+        if (!parent.Exists || PrivateDirectory.IsLink(parent)) return [];
+
+        return parent.EnumerateDirectories("run-*")
+            .Where(directory => PrivateDirectory.HasGeneratedName(directory.Name, "run-") && !PrivateDirectory.IsLink(directory))
+            .Select(directory => (Path: directory.FullName, Checkpoint: FindCheckpoint(directory.FullName)))
+            .Where(entry => includeOrphans || entry.Checkpoint is not null)
+            .OrderByDescending(entry => entry.Checkpoint?.LastWriteTimeUtc)
             .Select(entry => entry.Path);
+    }
+
+    private static FileInfo? FindCheckpoint(string path)
+    {
+        var file = new FileInfo(Path.Combine(path, CheckpointFile));
+        return file.Exists && !PrivateDirectory.IsLink(file) ? file : null;
+    }
 
     private bool Expired(SavedAntigravitySession saved) => clock.GetUtcNow() - saved.SavedAt >= Lifetime;
 
@@ -109,7 +120,8 @@ internal sealed class AntigravitySessions(string root, TimeProvider clock)
     {
         try
         {
-            var saved = JsonSerializer.Deserialize(File.ReadAllText(Path.Combine(path, CheckpointFile)),
+            if (FindCheckpoint(path) is not { } checkpointFile) return null;
+            var saved = JsonSerializer.Deserialize(File.ReadAllText(checkpointFile.FullName),
                 AntigravitySessionJson.Default.SavedAntigravitySession);
             if (saved is not { Key.Length: > 0, Checkpoint: { ConversationId.Length: > 0, HistoryCount: > 0,
                     Fingerprint.Length: 64, HistoryHash.Length: 64 } })

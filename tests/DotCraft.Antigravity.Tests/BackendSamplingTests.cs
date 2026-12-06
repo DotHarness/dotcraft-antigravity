@@ -201,8 +201,12 @@ public sealed class BackendSamplingTests
 
             var settings = capture.GetProperty("settings");
             Assert.True(settings.GetProperty("useG1Credits").GetBoolean());
-            Assert.Contains("mcp(dotcraft/*)", settings.GetProperty("permissions").GetProperty("allow").EnumerateArray().Select(e => e.GetString()));
-            Assert.Contains("command(*)", settings.GetProperty("permissions").GetProperty("deny").EnumerateArray().Select(e => e.GetString()));
+            Assert.Equal("request-review", settings.GetProperty("toolPermission").GetString());
+            var permissions = settings.GetProperty("permissions");
+            Assert.Equal("mcp(dotcraft/*)", Assert.Single(permissions.GetProperty("allow").EnumerateArray()).GetString());
+            var denyRules = permissions.GetProperty("deny").EnumerateArray().Select(e => e.GetString()).ToArray();
+            Assert.Contains("command(*)", denyRules);
+            Assert.Contains("read_file(*)", denyRules);
 
             Assert.Equal("true", capture.GetProperty("disableAutoUpdate").GetString());
             Assert.Equal(JsonValueKind.Null, capture.GetProperty("leakedSecret").ValueKind);
@@ -264,9 +268,6 @@ public sealed class BackendSamplingTests
         Assert.Equal(first.ResponseId, second.ResponseId);
         Assert.Equal(pid, Assert.Single(fixture.ChatPids));
         Assert.Contains("tools: []", fixture.Capture.GetProperty("agentMarkdown").GetString());
-        var permissions = fixture.Capture.GetProperty("settings").GetProperty("permissions");
-        Assert.Equal("mcp(dotcraft/*)", Assert.Single(permissions.GetProperty("allow").EnumerateArray()).GetString());
-        Assert.Contains(permissions.GetProperty("deny").EnumerateArray(), rule => rule.GetString() == "read_file(*)");
     }
 
     [Fact]

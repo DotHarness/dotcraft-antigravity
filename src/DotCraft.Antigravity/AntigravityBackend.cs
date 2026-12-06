@@ -8,14 +8,14 @@ using Microsoft.Extensions.AI;
 
 namespace DotCraft.Antigravity;
 
-internal sealed class AntigravityBackend : IModelBackendSource, IModelBackend, ITurnLifecycleContributor, IAsyncDisposable
+internal sealed class AntigravityBackend : IAsyncDisposable
 {
     private const int MaxIdleRuns = 6;
     private static readonly TimeSpan StopConfirmationTimeout = TimeSpan.FromSeconds(3);
 
     private readonly AntigravitySettings _settings;
     private readonly string _root;
-    private readonly string? _configDirectory;
+    private readonly AntigravityProfile _profile;
     private readonly TimeProvider _clock;
     private readonly TimeSpan _toolBatchWindow;
     private readonly AntigravityModels _models = new();
@@ -30,10 +30,11 @@ internal sealed class AntigravityBackend : IModelBackendSource, IModelBackend, I
     private DateTimeOffset _nextSessionSweep;
     private int _disposed;
 
-    public IModelBackend Backend => this;
     public CancellationToken Stopping => _stopping.Token;
 
-    public ModelBackendDescriptor Descriptor { get; } = new(
+    public ModelBackendDescriptor Descriptor => ModelDescriptor;
+
+    internal static ModelBackendDescriptor ModelDescriptor { get; } = new(
         "antigravity",
         "Antigravity",
         "antigravity",
@@ -50,29 +51,27 @@ internal sealed class AntigravityBackend : IModelBackendSource, IModelBackend, I
         string root,
         CancellationToken stopping = default,
         TimeProvider? clock = null,
-        string? configDirectory = null,
         TimeSpan? toolBatchWindow = null)
     {
         _settings = settings;
         _root = root;
-        _configDirectory = configDirectory;
+        _profile = new(settings, root);
         _clock = clock ?? TimeProvider.System;
         _toolBatchWindow = toolBatchWindow ?? AntigravityRun.DefaultToolBatchWindow;
         _limits = new AntigravityLimits(_clock);
         _stopping = CancellationTokenSource.CreateLinkedTokenSource(stopping);
-        _usage = new AntigravityUsage(settings, root, _limits, _stopping.Token, _clock, configDirectory);
+        _usage = new AntigravityUsage(settings, root, _profile, _limits, _clock);
         _processExitHandler = static (_, _) => AntigravityProcess.TerminateTrackedProcesses();
         AppDomain.CurrentDomain.ProcessExit += _processExitHandler;
 
         Directory.CreateDirectory(root);
         _sessions = new AntigravitySessions(root, _clock);
-        PrivateDirectory.SweepStale(root, "usage-");
-        PrivateDirectory.SweepStale(root, "probe-");
+        PrivateDirectory.RetireLegacyTransientDirectories(root, _clock.GetUtcNow());
     }
 
     public IModelProvider CreateProvider(ModelBackendContext context) => new Provider(this, context.Stopping);
 
-    internal async Task CheckReadyAsync(AntigravityAccount account, AntigravityRequest request, CancellationToken ct)
+    private async Task CheckReadyAsync(AntigravityAccount account, AntigravityRequest request, CancellationToken ct)
     {
         _limits.ThrowIfBlocked();
 
@@ -92,15 +91,20 @@ internal sealed class AntigravityBackend : IModelBackendSource, IModelBackend, I
             }
         }
 
-        var status = await account.GetStatusAsync(ct);
+        var status = await account.GetStatusUnderGateAsync(ct);
         if (!status.IsAuthenticated)
         {
             var code = status.FailureCode;
             var message = status.FailureMessage;
-            var needsLogin = code == AntigravityAccount.LoginRequiredCode;
+            int? statusCode = code switch
+            {
+                AntigravityAccount.LoginRequiredCode => 401,
+                AntigravityLimits.SuspendedCode => 403,
+                _ => null
+            };
             throw new ProviderFailureException(
-                new ProviderFailure(needsLogin ? ProviderFailureKind.Unauthorized : ProviderFailureKind.Other,
-                    HttpStatus: needsLogin ? 401 : null, ProviderErrorCode: code) { Message = message },
+                new ProviderFailure(statusCode is not null ? ProviderFailureKind.Unauthorized : ProviderFailureKind.Other,
+                    HttpStatus: statusCode, ProviderErrorCode: code) { Message = message },
                 new InvalidOperationException($"{code}: {message}"));
         }
     }
@@ -109,10 +113,10 @@ internal sealed class AntigravityBackend : IModelBackendSource, IModelBackend, I
         string.Join('\0', runtime.ProviderId, identity.CurrentThreadId, identity.ContextWindowId, identity.RequestKind.ToString());
 
     private string BuildSessionKey(string runKey) =>
-        AntigravityRequest.Hash(string.Join('\0', runKey, _settings.ExecutablePath,
-            _configDirectory ?? Environment.GetEnvironmentVariable("ANTIGRAVITY_CONFIG_DIR")));
+        AntigravityRequest.Hash(string.Join('\0', runKey, _settings.ExecutablePath));
 
-    internal async IAsyncEnumerable<ChatResponseUpdate> SampleAsync(
+    private async IAsyncEnumerable<ChatResponseUpdate> SampleAsync(
+        AntigravityAccount account,
         AntigravityRequest request,
         [EnumeratorCancellation] CancellationToken ct)
     {
@@ -123,9 +127,13 @@ internal sealed class AntigravityBackend : IModelBackendSource, IModelBackend, I
         var token = linked.Token;
 
         AntigravityRun run;
-        await _gate.WaitAsync(token);
+        await _profile.AccountGate.WaitAsync(token);
+        var runGateHeld = false;
         try
         {
+            await CheckReadyAsync(account, request, token);
+            await _gate.WaitAsync(token);
+            runGateHeld = true;
             _runs.TryGetValue(key, out var prior);
             if (prior?.IsBusy == true)
                 throw new InvalidOperationException("Antigravity.ConcurrentSampling: This conversation already has an active sampling request.");
@@ -193,7 +201,8 @@ internal sealed class AntigravityBackend : IModelBackendSource, IModelBackend, I
         }
         finally
         {
-            _gate.Release();
+            if (runGateHeld) _gate.Release();
+            _profile.AccountGate.Release();
         }
 
         var completed = false;
@@ -249,7 +258,10 @@ internal sealed class AntigravityBackend : IModelBackendSource, IModelBackend, I
     private void InvalidateAuthenticationIfNeeded(Exception? error)
     {
         if (error is ProviderFailureException { Failure.Kind: ProviderFailureKind.Unauthorized })
+        {
             _authCache.Clear();
+            _usage.Clear();
+        }
     }
 
     private async Task<AntigravityRun> StartAsync(
@@ -274,9 +286,9 @@ internal sealed class AntigravityBackend : IModelBackendSource, IModelBackend, I
                         Stopping,
                         identity,
                         _clock,
+                        _profile,
                         existingDirectory: directory,
                         resumeConversationId: checkpoint.ConversationId,
-                        configDirectory: _configDirectory,
                         toolBatchWindow: _toolBatchWindow);
 
                     attached = true;
@@ -299,7 +311,7 @@ internal sealed class AntigravityBackend : IModelBackendSource, IModelBackend, I
             Stopping,
             identity,
             _clock,
-            configDirectory: _configDirectory,
+            _profile,
             toolBatchWindow: _toolBatchWindow);
 
         return await LaunchAsync(key, coldRun, input: null, ct);
@@ -452,7 +464,13 @@ internal sealed class AntigravityBackend : IModelBackendSource, IModelBackend, I
         if (Interlocked.Exchange(ref _disposed, 1) != 0) return;
         AppDomain.CurrentDomain.ProcessExit -= _processExitHandler;
         await _stopping.CancelAsync();
-        await StopRunsAsync(preserveSessions: true);
+        await _profile.AccountGate.WaitAsync();
+        try
+        {
+            await StopRunsAsync(preserveSessions: true);
+            _profile.Dispose();
+        }
+        finally { _profile.AccountGate.Release(); }
         _stopping.Dispose();
         _gate.Dispose();
     }
@@ -461,7 +479,7 @@ internal sealed class AntigravityBackend : IModelBackendSource, IModelBackend, I
         : IModelProvider, IProviderModelRuntimeResolver, IModelCatalogProvider, IProviderAuthenticator, IProviderUsageReader
     {
         private readonly AntigravityAccount _account = new(
-            backend._settings,
+            backend._profile,
             backend._root,
             backend._models,
             backend._usage,
@@ -470,7 +488,6 @@ internal sealed class AntigravityBackend : IModelBackendSource, IModelBackend, I
             stopping,
             backend.StopRunsAsync,
             backend._clock,
-            backend._configDirectory,
             backend._authCache);
 
         public IReadOnlyCollection<string> Protocols => new[] { "antigravity" };
@@ -526,8 +543,7 @@ internal sealed class AntigravityBackend : IModelBackendSource, IModelBackend, I
         {
             using var linked = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, stopping);
             var request = new AntigravityRequest(runtime, messages, options, backend._settings);
-            await backend.CheckReadyAsync(account, request, linked.Token);
-            await foreach (var update in backend.SampleAsync(request, linked.Token))
+            await foreach (var update in backend.SampleAsync(account, request, linked.Token))
                 yield return update;
         }
 

@@ -25,11 +25,12 @@ internal sealed class BackendFixture : IAsyncDisposable
         "fake-cli",
         "DotCraft.Antigravity.FakeCli" + (OperatingSystem.IsWindows() ? ".exe" : ""));
 
-    public BackendFixture(bool allowAiCredits = false, int idleTimeoutSeconds = 10, int requestTimeoutSeconds = 30, TimeProvider? clock = null)
+    public BackendFixture(bool allowAiCredits = false, int idleTimeoutSeconds = 10, int requestTimeoutSeconds = 30,
+        TimeProvider? clock = null, bool showQuota = false)
     {
         _settings = AntigravitySettings.Read(JsonSerializer.SerializeToElement(new
         {
-            executablePath = Executable, idleTimeoutSeconds, allowAiCredits, requestTimeoutSeconds
+            executablePath = Executable, idleTimeoutSeconds, allowAiCredits, requestTimeoutSeconds, showQuota
         }));
         _clock = clock;
         Start();
@@ -44,7 +45,6 @@ internal sealed class BackendFixture : IAsyncDisposable
             Root,
             _stopping.Token,
             clock: _clock,
-            configDirectory: Root,
             toolBatchWindow: TimeSpan.FromMilliseconds(40));
         Provider = Backend.CreateProvider(new ModelBackendContext(Runtime, new UnusedCredentials(), _stopping.Token));
         Client = Provider.CreateChatClient(Runtime);

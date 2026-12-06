@@ -6,15 +6,27 @@ Console.InputEncoding = Encoding.UTF8;
 
 var cwd = Environment.CurrentDirectory;
 var runDir = Directory.GetParent(cwd)!.FullName;
-var root = Environment.GetEnvironmentVariable("ANTIGRAVITY_CONFIG_DIR") is { Length: > 0 } cfg
-    ? cfg
-    : Directory.GetParent(runDir)!.FullName;
+var root = Directory.GetParent(runDir)!.FullName;
+var home = Environment.GetEnvironmentVariable("HOME")!;
+if (args.SequenceEqual(["--version"]))
+{
+    var versionPath = Path.Combine(root, "fake-version.txt");
+    Console.WriteLine(File.Exists(versionPath) ? await File.ReadAllTextAsync(versionPath) : "1.5.25");
+    return 0;
+}
+
 Directory.CreateDirectory(root);
 
 var pid = Environment.ProcessId;
 var startTicks = System.Diagnostics.Process.GetCurrentProcess().StartTime.ToUniversalTime().Ticks;
-var accountPath = Path.Combine(root, "fake-account.json");
-await File.WriteAllTextAsync(Path.Combine(root, $"started-{pid}.json"), JsonSerializer.Serialize(new { pid, startTicks, args }));
+var accountPath = Path.Combine(Path.GetDirectoryName(home)!, "fake-account.json");
+await File.WriteAllTextAsync(Path.Combine(root, $"started-{pid}.json"), JsonSerializer.Serialize(new
+{
+    pid, startTicks, home, args,
+    userProfile = Environment.GetEnvironmentVariable("USERPROFILE"),
+    forceFile = Environment.GetEnvironmentVariable("AGY_CLI_FORCE_FILE_TOKEN_STORAGE"),
+    hasExternalConfig = Environment.GetEnvironmentVariable("ANTIGRAVITY_CONFIG_DIR") is not null
+}));
 
 bool IsAuthenticated()
 {
@@ -25,6 +37,13 @@ bool IsAuthenticated()
 
 if (args.FirstOrDefault() == "models")
 {
+    if (File.Exists(Path.Combine(root, "fake-model-probe-hangs")))
+        await Task.Delay(Timeout.InfiniteTimeSpan);
+    if (File.Exists(Path.Combine(root, "fake-suspended")))
+    {
+        await Console.Error.WriteLineAsync("403 PERMISSION_DENIED: This service has been disabled in this account for violation of Terms of Service.");
+        return 1;
+    }
     if (!IsAuthenticated())
     {
         await Console.Error.WriteLineAsync("Error: authentication required. Run `agy` to sign in.");
@@ -89,71 +108,22 @@ if (args.Length >= 2 && args[0] == "acp" && args.Contains("--login"))
     return 0;
 }
 
-if (args.Contains("-p"))
+if (args.SequenceEqual(["usage", "--json"]))
 {
-    var pIdx = Array.IndexOf(args, "-p");
-    var prompt = pIdx >= 0 && pIdx + 1 < args.Length ? args[pIdx + 1] : string.Empty;
-    if (prompt == "/logout")
-    {
-        await File.WriteAllTextAsync(accountPath, "{\"authenticated\":false}");
-        Console.WriteLine("{\"status\":\"SUCCESS\",\"response\":\"Signed out\"}");
-        return 0;
-    }
-
-    if (prompt == "/usage")
-    {
-        if (!IsAuthenticated())
-        {
-            await Console.Error.WriteLineAsync("authentication required");
-            return 1;
-        }
-        var usageHome = Environment.GetEnvironmentVariable("HOME") ?? "";
-        var usageSettingsPath = Path.Combine(usageHome, ".gemini", "antigravity-cli", "settings.json");
-        if (File.Exists(usageSettingsPath))
-        {
-            using var settingsDoc = JsonDocument.Parse(await File.ReadAllTextAsync(usageSettingsPath));
-            if (settingsDoc.RootElement.TryGetProperty("disableSlashCommands", out var disableProp)
-                && disableProp.ValueKind == JsonValueKind.True)
-            {
-                Console.WriteLine("{\"status\":\"SUCCESS\",\"response\":\"\",\"num_turns\":1,\"usage\":{\"total_tokens\":4738}}");
-                return 0;
-            }
-        }
-        var usagePath = Path.Combine(root, "fake-usage.json");
-        if (File.Exists(usagePath))
-        {
-            Console.WriteLine(await File.ReadAllTextAsync(usagePath));
-            return 0;
-        }
-        Console.WriteLine("""
-            {
-              "command": {
-                "name": "usage",
-                "data": {
-                  "plan": "Google AI Pro",
-                  "credits": 420,
-                  "groups": [
-                    {
-                      "name": "Gemini Models",
-                      "buckets": [
-                        { "id": "gemini-5h", "window": "5h", "remaining_fraction": 0.8, "reset_time": "2099-01-01T05:00:00Z" },
-                        { "id": "gemini-weekly", "window": "weekly", "remaining_fraction": 0.5, "reset_time": "2099-01-08T00:00:00Z" }
-                      ]
-                    },
-                    {
-                      "name": "Claude and GPT models",
-                      "buckets": [
-                        { "id": "claude-5h", "window": "5h", "remaining_fraction": 0.35, "reset_time": "2099-01-01T06:00:00Z" },
-                        { "id": "claude-weekly", "window": "weekly", "remaining_fraction": 0.42, "reset_time": "2099-01-08T02:00:00Z" }
-                      ]
-                    }
-                  ]
-                }
-              }
-            }
-            """);
-        return 0;
-    }
+    if (!IsAuthenticated()) return 1;
+    Console.WriteLine("""
+        {"status":"SUCCESS","command":{"name":"usage","data":{"groups":[
+          {"name":"Gemini Models","buckets":[
+            {"id":"gemini-5h","window":"5h","remaining_fraction":0.8,"reset_time":"2099-01-01T05:00:00Z"},
+            {"id":"gemini-weekly","window":"weekly","remaining_fraction":0.6,"reset_time":"2099-01-08T00:00:00Z"}]},
+          {"name":"Claude and GPT models","buckets":[
+            {"id":"3p-5h","window":"5h","remaining_fraction":0.4,"reset_time":"2099-01-01T06:00:00Z"}]}
+        ]}}}
+        """);
+    return 0;
 }
 
-return args.FirstOrDefault() == "acp" ? await new FakeAcp(args, root, cwd).RunAsync() : 2;
+return args.FirstOrDefault() == "acp"
+    ? await new FakeAcp(args, root, cwd, IsAuthenticated,
+        () => File.WriteAllTextAsync(accountPath, "{\"authenticated\":false}")).RunAsync()
+    : 2;

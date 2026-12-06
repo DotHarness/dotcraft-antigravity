@@ -37,9 +37,53 @@ public sealed class BackendAccountTests
         Assert.Single(interaction.Events, e => e.Kind == "info");
         Assert.Equal(["manual_code", "manual_code"], interaction.Prompts.Select(p => p.Kind));
         Assert.Equal("dotcraft-no-browser", Assert.Single(fixture.Files("login-*.json")).GetProperty("browser").GetString());
+        Assert.Single(fixture.Files("session-*.json"));
+        Assert.Empty(fixture.ChatPids);
 
+        await fixture.RestartAsync();
+        auth = Assert.IsAssignableFrom<IProviderAuthenticator>(fixture.Provider);
+        Assert.True((await auth.GetStatusAsync(default)).IsAuthenticated);
+        await fixture.Client.GetResponseAsync([new(ChatRole.User, "hello")]);
         await auth.LogoutAsync(default);
+        Assert.Single(fixture.Files("logout-*.json"));
         Assert.False((await auth.GetStatusAsync(default)).IsAuthenticated);
+
+        var home = Path.Combine(fixture.Root, "cli-profile");
+        Assert.All(fixture.Files("started-*.json"), call =>
+        {
+            Assert.Equal(home, call.GetProperty("home").GetString());
+            Assert.Equal(home, call.GetProperty("userProfile").GetString());
+            Assert.Equal("1", call.GetProperty("forceFile").GetString());
+            var args = call.GetProperty("args").EnumerateArray().Select(value => value.GetString()!).ToArray();
+            if (args[0] == "acp")
+                Assert.Equal(["--gemini-dir", Path.Combine(home, ".gemini"), "--app-data-dir", "antigravity-cli"], args[1..5]);
+        });
+    }
+
+    [Fact]
+    public async Task LoginRequiresAnAuthenticatedAcpSession()
+    {
+        await using var fixture = new BackendFixture();
+        await File.WriteAllTextAsync(Path.Combine(fixture.Root, "fake-account.json"), "{\"authenticated\":false}");
+        await File.WriteAllTextAsync(Path.Combine(fixture.Root, "fake-acp-auth-rejected"), "");
+        var auth = Assert.IsAssignableFrom<IProviderAuthenticator>(fixture.Provider);
+
+        await Assert.ThrowsAsync<ProviderAuthenticationException>(() =>
+            auth.LoginAsync("cli", new Interaction("good-code"), default));
+        Assert.Empty(fixture.ChatPids);
+    }
+
+    [Fact]
+    public async Task LogoutDoesNotSendAPromptWhenTheCliHasNoLogoutCapability()
+    {
+        await using var fixture = new BackendFixture();
+        await File.WriteAllTextAsync(Path.Combine(fixture.Root, "fake-no-logout"), "");
+        var auth = Assert.IsAssignableFrom<IProviderAuthenticator>(fixture.Provider);
+
+        await Assert.ThrowsAsync<ProviderAuthenticationException>(() => auth.LogoutAsync(default));
+        Assert.True((await auth.GetStatusAsync(default)).IsAuthenticated);
+        Assert.Empty(fixture.ChatPids);
+        Assert.Empty(fixture.Files("logout-*.json"));
     }
 
     [Fact]
@@ -186,52 +230,68 @@ public sealed class BackendAccountTests
     }
 
     [Fact]
-    public async Task UsageParsesQuotaPoolsPlanAndCreditsFromCliJson()
+    public async Task ReadsOfficialQuotaInTheSignedInProfileAndClearsItOnLogout()
     {
-        await using var fixture = new BackendFixture();
-        var reader = Assert.IsAssignableFrom<IProviderUsageReader>(fixture.Provider);
+        var clock = new ManualClock();
+        await using var fixture = new BackendFixture(clock: clock, showQuota: true);
+        var usage = Assert.IsAssignableFrom<IProviderUsageReader>(fixture.Provider);
+        var auth = Assert.IsAssignableFrom<IProviderAuthenticator>(fixture.Provider);
+        var home = Path.Combine(fixture.Root, "cli-profile");
+        var credential = Path.Combine(home, ".gemini", "antigravity-cli", "antigravity-oauth-token");
 
-        var snapshot = await reader.ReadAsync(default);
+        System.Text.Json.JsonElement[] QuotaCalls() => fixture.Files("started-*.json")
+            .Where(invocation => invocation.GetProperty("args")[0].GetString() == "usage").ToArray();
 
-        Assert.NotNull(snapshot);
-        Assert.Equal("Google AI Pro", snapshot!.PlanType);
-        Assert.Equal("420", snapshot.Credits!.Balance);
-        Assert.Equal("gemini_5h,gemini_weekly,claude_5h,claude_weekly", snapshot.Labels!["pool_order"]);
-        Assert.Equal(80.0, snapshot.Values["pool.gemini_5h.remaining"]);
-        Assert.Equal(35.0, snapshot.Values["pool.claude_5h.remaining"]);
-        Assert.Equal("Gemini (5h)", snapshot.Labels["pool.gemini_5h.name"]);
-        Assert.Equal("Claude / GPT (5h)", snapshot.Labels["pool.claude_5h.name"]);
-        Assert.Equal(20, snapshot.Primary!.UsedPercent);
-        Assert.Equal(TimeSpan.FromHours(5), snapshot.Primary.WindowDuration);
-        Assert.Equal(50, snapshot.Secondary!.UsedPercent);
-        Assert.Equal(TimeSpan.FromDays(7), snapshot.Secondary.WindowDuration);
+        Assert.True((await auth.GetStatusAsync(default)).IsAuthenticated);
+        await File.WriteAllTextAsync(credential, "fixture credential");
+        var first = Assert.IsType<ProviderUsageSnapshot>(await usage.ReadAsync(default));
+        Assert.Equal(80, first.Values["pool.gemini_5h.remaining"]);
+        Assert.Equal(40, first.Values["pool.3p_5h.remaining"]);
+        Assert.Equal(home, Assert.Single(QuotaCalls()).GetProperty("home").GetString());
+        Assert.Equal(credential, Assert.Single(Directory.EnumerateFiles(fixture.Root, "antigravity-oauth-token", SearchOption.AllDirectories)));
 
-        var processCountAfterFirstRead = fixture.Files("started-*.json").Length;
-        await using var secondBackend = new AntigravityBackend(
-            new AntigravitySettings(BackendFixture.Executable),
-            Path.Combine(fixture.Root, "other-workspace"),
-            configDirectory: fixture.Root);
-        var secondProvider = secondBackend.CreateProvider(new ModelBackendContext(fixture.Runtime, new DummyStore(), default));
-        var cachedFromDisk = await Assert.IsAssignableFrom<IProviderUsageReader>(secondProvider).ReadAsync(default);
+        await usage.ReadAsync(default);
+        Assert.Single(QuotaCalls());
+        clock.Advance(TimeSpan.FromMinutes(6));
+        Assert.NotNull(await usage.ReadAsync(default));
+        Assert.Equal(2, QuotaCalls().Length);
 
-        Assert.NotNull(cachedFromDisk);
-        Assert.Equal(snapshot.Primary.UsedPercent, cachedFromDisk!.Primary!.UsedPercent);
-        Assert.Equal(processCountAfterFirstRead, fixture.Files("started-*.json").Length);
+        await auth.LogoutAsync(default);
+        Assert.Null(await usage.ReadAsync(default));
+        Assert.Equal(2, QuotaCalls().Length);
     }
 
     [Fact]
-    public async Task QuotaCreditsValidationAndEarlyLogWatchdogBlockSubsequentRequests()
+    public async Task ReportsObservedLimitsWithoutStartingTheCli()
     {
-        await using var quotaFixture = new BackendFixture();
+        var clock = new ManualClock();
+        await using var quotaFixture = new BackendFixture(clock: clock);
+        var quotaReader = Assert.IsAssignableFrom<IProviderUsageReader>(quotaFixture.Provider);
+        Assert.Null(await quotaReader.ReadAsync(default));
+        Assert.Empty(quotaFixture.Files("started-*.json"));
+
         var quotaEx = await Assert.ThrowsAsync<ProviderFailureException>(() =>
             quotaFixture.Client.GetResponseAsync([new(ChatRole.User, "quota-error")]).WaitAsync(TimeSpan.FromSeconds(15)));
         Assert.Equal("Antigravity.QuotaReached", quotaEx.Failure.ProviderErrorCode);
-        Assert.Equal("quota_reached", (await Assert.IsAssignableFrom<IProviderUsageReader>(quotaFixture.Provider).ReadAsync(default))?.LimitReachedKind);
+        var commandCount = quotaFixture.Files("started-*.json").Length;
+        var snapshot = Assert.IsType<ProviderUsageSnapshot>(await quotaReader.ReadAsync(default));
+        Assert.Equal("quota_reached", snapshot.LimitReachedKind);
+        Assert.Equal((double)clock.GetUtcNow().AddMinutes(150).ToUnixTimeMilliseconds(), snapshot.Values["reset_epoch_ms"]);
+        Assert.Null(snapshot.Primary);
+        Assert.Null(snapshot.Credits);
+
+        clock.Advance(TimeSpan.FromMinutes(150));
+        Assert.Null(await quotaReader.ReadAsync(default));
+        Assert.Equal(commandCount, quotaFixture.Files("started-*.json").Length);
 
         await using var creditsFixture = new BackendFixture();
         var creditsEx = await Assert.ThrowsAsync<ProviderFailureException>(() =>
             creditsFixture.Client.GetResponseAsync([new(ChatRole.User, "credits-error")]).WaitAsync(TimeSpan.FromSeconds(15)));
         Assert.Equal("Antigravity.CreditsExhausted", creditsEx.Failure.ProviderErrorCode);
+        var creditsReader = Assert.IsAssignableFrom<IProviderUsageReader>(creditsFixture.Provider);
+        var credits = Assert.IsType<ProviderUsageSnapshot>(await creditsReader.ReadAsync(default));
+        Assert.Equal("credits_exhausted", credits.LimitReachedKind);
+        Assert.DoesNotContain("reset_epoch_ms", credits.Values.Keys);
 
         await using var valFixture = new BackendFixture();
         var valEx = await Assert.ThrowsAsync<ProviderFailureException>(() =>
@@ -249,54 +309,112 @@ public sealed class BackendAccountTests
     }
 
     [Fact]
-    public void UsageSummaryPrefersGeminiPoolsOverOtherGroups()
+    public async Task ExplicitSuspensionDoesNotRetryTheWorkerOrStartLogin()
     {
-        const string json = """
-            {
-              "groups": [
-                {
-                  "name": "Gemini Models",
-                  "buckets": [
-                    { "id": "gemini-5h", "window": "5h", "remaining_fraction": 1.0 },
-                    { "id": "gemini-weekly", "window": "weekly", "remaining_fraction": 0.9 }
-                  ]
-                },
-                {
-                  "name": "Claude and GPT models",
-                  "buckets": [
-                    { "id": "claude-5h", "window": "5h", "remaining_fraction": 0.0 },
-                    { "id": "claude-weekly", "window": "weekly", "remaining_fraction": 0.42 }
-                  ]
-                }
-              ]
-            }
-            """;
+        await using var fixture = new BackendFixture();
+        var error = await Assert.ThrowsAsync<ProviderFailureException>(() =>
+            fixture.Client.GetResponseAsync([new(ChatRole.User, "suspension-error")]));
+        Assert.Equal("Antigravity.ServiceSuspended", error.Failure.ProviderErrorCode);
+        Assert.Equal(403, error.Failure.HttpStatus);
+        Assert.Single(fixture.ChatPids);
 
-        var snapshot = AntigravityUsage.ParseUsageJson(json, DateTimeOffset.UtcNow);
-        Assert.NotNull(snapshot);
-        Assert.Equal(0, snapshot!.Primary!.UsedPercent);
-        Assert.Equal(10, snapshot.Secondary!.UsedPercent);
-        Assert.Null(snapshot.LimitReachedKind);
-        Assert.Equal(42.0, snapshot.Values["pool.claude_weekly.remaining"]);
+        await File.WriteAllTextAsync(Path.Combine(fixture.Root, "fake-suspended"), "");
+        var auth = Assert.IsAssignableFrom<IProviderAuthenticator>(fixture.Provider);
+        var loginError = await Assert.ThrowsAsync<ProviderAuthenticationException>(() =>
+            auth.LoginAsync("cli", new Interaction(), default));
+        Assert.Equal(error.Failure.ProviderErrorCode, loginError.Code);
+        Assert.Empty(fixture.Files("login-*.json"));
+    }
 
-        const string nonGeminiOnly = """
-            {
-              "groups": [
-                {
-                  "name": "Claude and GPT models",
-                  "buckets": [
-                    { "id": "claude-5h", "window": "5h", "remaining_fraction": 0.6 },
-                    { "id": "claude-weekly", "window": "weekly", "remaining_fraction": 0.42 }
-                  ]
-                }
-              ]
-            }
-            """;
+    [Fact]
+    public async Task UnsupportedCliNeverStartsAnAccountOperation()
+    {
+        await using var fixture = new BackendFixture();
+        await File.WriteAllTextAsync(Path.Combine(fixture.Root, "fake-version.txt"), "1.5.17");
+        var auth = Assert.IsAssignableFrom<IProviderAuthenticator>(fixture.Provider);
 
-        var fallback = AntigravityUsage.ParseUsageJson(nonGeminiOnly, DateTimeOffset.UtcNow);
-        Assert.NotNull(fallback);
-        Assert.Equal(40, fallback!.Primary!.UsedPercent);
-        Assert.Equal(58, fallback.Secondary!.UsedPercent);
+        Assert.Equal("Antigravity.ProfileIsolationUnsupported", (await auth.GetStatusAsync(default)).FailureCode);
+        var login = await Assert.ThrowsAsync<ProviderAuthenticationException>(
+            () => auth.LoginAsync("cli", new Interaction(), default));
+        Assert.Equal("Antigravity.ProfileIsolationUnsupported", login.Code);
+        await Assert.ThrowsAsync<ProviderAuthenticationException>(() => auth.LogoutAsync(default));
+        Assert.Empty(fixture.Files("started-*.json"));
+    }
+
+    [Fact]
+    public async Task SigningOutOneWorkspaceLeavesTheOtherProfileAndExternalCredentialUntouched()
+    {
+        await using var first = new BackendFixture();
+        await using var other = new BackendFixture();
+        var external = Path.Combine(first.Root, "external-cli");
+        Directory.CreateDirectory(external);
+        var token = Path.Combine(external, "antigravity-oauth-token");
+        await File.WriteAllTextAsync(token, "external credential fixture");
+        var savedOverride = Environment.GetEnvironmentVariable("ANTIGRAVITY_CONFIG_DIR");
+        Environment.SetEnvironmentVariable("ANTIGRAVITY_CONFIG_DIR", external);
+        try
+        {
+            var firstAuth = Assert.IsAssignableFrom<IProviderAuthenticator>(first.Provider);
+            var otherAuth = Assert.IsAssignableFrom<IProviderAuthenticator>(other.Provider);
+            Assert.True((await otherAuth.GetStatusAsync(default)).IsAuthenticated);
+            await first.Client.GetResponseAsync([new(ChatRole.User, "hello")]);
+            Assert.DoesNotContain(Directory.EnumerateFiles(Path.Combine(first.Root, "cli-profile"), "*", SearchOption.AllDirectories),
+                file => Path.GetFileName(file) == "antigravity-oauth-token");
+
+            await firstAuth.LogoutAsync(default);
+            Assert.False((await firstAuth.GetStatusAsync(default)).IsAuthenticated);
+            await other.RestartAsync();
+            otherAuth = Assert.IsAssignableFrom<IProviderAuthenticator>(other.Provider);
+            Assert.True((await otherAuth.GetStatusAsync(default)).IsAuthenticated);
+
+            Assert.Equal("external credential fixture", await File.ReadAllTextAsync(token));
+            Assert.All(first.Files("started-*.json").Concat(other.Files("started-*.json")), invocation =>
+                Assert.False(invocation.GetProperty("hasExternalConfig").GetBoolean()));
+        }
+        finally { Environment.SetEnvironmentVariable("ANTIGRAVITY_CONFIG_DIR", savedOverride); }
+    }
+
+    [Fact]
+    public async Task SignInDoesNotStartOAuthIfTheStatusProbeTimesOut()
+    {
+        await using var fixture = new BackendFixture();
+        await File.WriteAllTextAsync(Path.Combine(fixture.Root, "fake-model-probe-hangs"), "");
+        var auth = Assert.IsAssignableFrom<IProviderAuthenticator>(fixture.Provider);
+        var interaction = new Interaction();
+
+        var error = await Assert.ThrowsAsync<ProviderAuthenticationException>(
+            () => auth.LoginAsync("cli", interaction, default).WaitAsync(TimeSpan.FromSeconds(25)));
+
+        Assert.Equal("Antigravity.AuthProbeTimeout", error.Code);
+        Assert.Empty(interaction.Events);
+        Assert.Empty(fixture.Files("login-*.json"));
+        var probe = Assert.Single(fixture.Files("started-*.json"));
+        Assert.False(BackendFixture.IsAlive(probe.GetProperty("pid").GetInt32(), probe.GetProperty("startTicks").GetInt64()));
+    }
+
+    [Fact]
+    public async Task CancelledLoginReleasesTheProfileAndAllowsAnotherSignIn()
+    {
+        await using var fixture = new BackendFixture();
+        await File.WriteAllTextAsync(Path.Combine(fixture.Root, "fake-account.json"), "{\"authenticated\":false}");
+        var auth = Assert.IsAssignableFrom<IProviderAuthenticator>(fixture.Provider);
+        var pending = new HangingInteraction();
+        using var cancellation = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        var login = auth.LoginAsync("cli", pending, cancellation.Token);
+
+        await pending.CodeRequested.Task.WaitAsync(cancellation.Token);
+        await cancellation.CancelAsync();
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => login);
+        Assert.False((await auth.GetStatusAsync(default)).IsAuthenticated);
+        Assert.True((await auth.LoginAsync("cli", new Interaction("good-code"), default)).IsAuthenticated);
+    }
+
+    private sealed class ManualClock : TimeProvider
+    {
+        private DateTimeOffset _now = new(2026, 1, 1, 0, 0, 0, TimeSpan.Zero);
+
+        public override DateTimeOffset GetUtcNow() => _now;
+        public void Advance(TimeSpan elapsed) => _now += elapsed;
     }
 
     private sealed class Interaction(params string[] answers) : IProviderLoginInteraction
@@ -320,6 +438,7 @@ public sealed class BackendAccountTests
 
     private sealed class HangingInteraction : IProviderLoginInteraction
     {
+        public TaskCompletionSource CodeRequested { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
         public List<ProviderLoginEvent> Events { get; } = [];
 
         public ValueTask NotifyAsync(ProviderLoginEvent notification, CancellationToken cancellationToken)
@@ -330,6 +449,7 @@ public sealed class BackendAccountTests
 
         public async Task<string> PromptAsync(ProviderLoginPrompt prompt, CancellationToken cancellationToken)
         {
+            CodeRequested.TrySetResult();
             await Task.Delay(Timeout.InfiniteTimeSpan, cancellationToken);
             return string.Empty;
         }

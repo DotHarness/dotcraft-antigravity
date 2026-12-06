@@ -5,17 +5,24 @@ namespace DotCraft.Antigravity;
 
 internal sealed partial class AntigravityLimits(TimeProvider? clock = null)
 {
+    public const string SuspendedCode = "Antigravity.ServiceSuspended";
+    public const string SuspendedMessage = "Google has suspended Antigravity access for this account. Follow Google's Antigravity appeal instructions.";
+
+    public static bool IsSuspension(string text) =>
+        text.Contains("This service has been disabled in this account", StringComparison.OrdinalIgnoreCase)
+        || text.Contains("violation of Terms of Service", StringComparison.OrdinalIgnoreCase);
+
     private readonly TimeProvider _clock = clock ?? TimeProvider.System;
     private readonly object _gate = new();
     private LimitBlock? _block;
 
-    public (string? LimitReachedKind, DateTimeOffset? BlockedUntil, string? ValidationUrl) Snapshot()
+    public (string? LimitReachedKind, string? ValidationUrl, DateTimeOffset? ObservedResetAt) Snapshot()
     {
         var now = _clock.GetUtcNow();
         lock (_gate)
         {
             var current = ActiveLocked(now);
-            return (current?.Kind, current?.Until, current?.ValidationUrl);
+            return (current?.Kind, current?.ValidationUrl, current?.ObservedResetAt);
         }
     }
 
@@ -50,6 +57,13 @@ internal sealed partial class AntigravityLimits(TimeProvider? clock = null)
                 : $"{rawMessage}\n{stderrTail}";
         var now = _clock.GetUtcNow();
 
+        if (IsSuspension(combined))
+        {
+            return new ProviderFailureException(
+                new ProviderFailure(ProviderFailureKind.Unauthorized, 403, SuspendedCode) { Message = SuspendedMessage },
+                new InvalidOperationException($"{SuspendedCode}: {SuspendedMessage}"));
+        }
+
         var validationUrl = ExtractValidationUrl(combined);
         if (validationUrl is not null || combined.Contains("VALIDATION_REQUIRED", StringComparison.OrdinalIgnoreCase))
         {
@@ -80,30 +94,32 @@ internal sealed partial class AntigravityLimits(TimeProvider? clock = null)
 
         if (CreditsExhaustedRegex().IsMatch(combined))
         {
-            var until = ParseResetTime(combined, now) ?? now.AddMinutes(5);
+            var resetAt = ParseResetTime(combined, now);
             var block = new LimitBlock(
                 "credits_exhausted",
                 "Antigravity.CreditsExhausted",
                 "Your Google One AI credits balance is exhausted.",
-                Until: until,
+                Until: resetAt ?? now.AddMinutes(5),
                 ValidationUrl: null,
                 FailureKind: ProviderFailureKind.UsageLimitExceeded,
-                StatusCode: 429);
+                StatusCode: 429,
+                ObservedResetAt: resetAt);
             lock (_gate) _block = block;
             return block.ToException();
         }
 
         if (QuotaReachedRegex().IsMatch(combined))
         {
-            var until = ParseResetTime(combined, now) ?? now.AddMinutes(5);
+            var resetAt = ParseResetTime(combined, now);
             var block = new LimitBlock(
                 "quota_reached",
                 "Antigravity.QuotaReached",
                 "Antigravity quota reached. Wait for reset or enable AI credits in plugin settings.",
-                Until: until,
+                Until: resetAt ?? now.AddMinutes(5),
                 ValidationUrl: null,
                 FailureKind: ProviderFailureKind.UsageLimitExceeded,
-                StatusCode: 429);
+                StatusCode: 429,
+                ObservedResetAt: resetAt);
             lock (_gate) _block = block;
             return block.ToException();
         }
@@ -113,24 +129,15 @@ internal sealed partial class AntigravityLimits(TimeProvider? clock = null)
         return new InvalidOperationException($"Antigravity.InferenceFailed: {detail}");
     }
 
-    public static string? CheckEarlyQuotaLog(string isolatedGeminiDir, DateTimeOffset turnStartUtc)
+    public static string? CheckEarlyQuotaLog(string path, long fromOffset)
     {
-        var logDir = Path.Combine(isolatedGeminiDir, "log");
-        if (!Directory.Exists(logDir)) return null;
-
         try
         {
-            var latest = Directory.EnumerateFiles(logDir, "acp-*.log")
-                .Concat(Directory.EnumerateFiles(logDir, "cli-*.log"))
-                .Select(path => new FileInfo(path))
-                .OrderByDescending(info => info.LastWriteTimeUtc)
-                .FirstOrDefault();
+            using var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+            var length = stream.Length;
+            if (length <= fromOffset) return null;
 
-            if (latest is null || latest.LastWriteTimeUtc < turnStartUtc.UtcDateTime.AddSeconds(-2))
-                return null;
-
-            using var stream = new FileStream(latest.FullName, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
-            var start = Math.Max(0, stream.Length - 16_384);
+            var start = Math.Max(fromOffset, length - 16_384);
             stream.Seek(start, SeekOrigin.Begin);
             using var reader = new StreamReader(stream);
             var tail = reader.ReadToEnd();
@@ -139,7 +146,7 @@ internal sealed partial class AntigravityLimits(TimeProvider? clock = null)
             {
                 var line = rawLine.Trim();
                 if (string.IsNullOrEmpty(line)) continue;
-                if (line.Contains("VALIDATION_REQUIRED", StringComparison.OrdinalIgnoreCase))
+                if (line.Contains("VALIDATION_REQUIRED", StringComparison.OrdinalIgnoreCase) || IsSuspension(line))
                     return line;
                 if (CreditsExhaustedRegex().IsMatch(line))
                     return line;
@@ -148,9 +155,7 @@ internal sealed partial class AntigravityLimits(TimeProvider? clock = null)
                     return line;
             }
         }
-        catch
-        {
-        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { }
         return null;
     }
 
@@ -207,10 +212,11 @@ internal sealed partial class AntigravityLimits(TimeProvider? clock = null)
         DateTimeOffset? Until,
         string? ValidationUrl,
         ProviderFailureKind FailureKind,
-        int StatusCode)
+        int StatusCode,
+        DateTimeOffset? ObservedResetAt = null)
     {
         public ProviderFailureException ToException() => new(
-            new ProviderFailure(FailureKind, StatusCode, Code, ResetsAt: Until) { Message = Message },
+            new ProviderFailure(FailureKind, StatusCode, Code, ResetsAt: ObservedResetAt) { Message = Message },
             new InvalidOperationException($"{Code}: {Message}"));
     }
 
