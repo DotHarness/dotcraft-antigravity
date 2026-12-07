@@ -230,10 +230,10 @@ public sealed class BackendAccountTests
     }
 
     [Fact]
-    public async Task ReadsOfficialQuotaInTheSignedInProfileAndClearsItOnLogout()
+    public async Task ReadsOfficialQuotaByDefaultInTheSignedInProfileAndClearsItOnLogout()
     {
         var clock = new ManualClock();
-        await using var fixture = new BackendFixture(clock: clock, showQuota: true);
+        await using var fixture = new BackendFixture(clock: clock);
         var usage = Assert.IsAssignableFrom<IProviderUsageReader>(fixture.Provider);
         var auth = Assert.IsAssignableFrom<IProviderAuthenticator>(fixture.Provider);
         var home = Path.Combine(fixture.Root, "cli-profile");
@@ -262,10 +262,11 @@ public sealed class BackendAccountTests
     }
 
     [Fact]
-    public async Task ReportsObservedLimitsWithoutStartingTheCli()
+    public async Task ReportsObservedLimitsWhenTheCliDoesNotSupportUsage()
     {
         var clock = new ManualClock();
         await using var quotaFixture = new BackendFixture(clock: clock);
+        await File.WriteAllTextAsync(Path.Combine(quotaFixture.Root, "fake-version.txt"), "1.5.21");
         var quotaReader = Assert.IsAssignableFrom<IProviderUsageReader>(quotaFixture.Provider);
         Assert.Null(await quotaReader.ReadAsync(default));
         Assert.Empty(quotaFixture.Files("started-*.json"));

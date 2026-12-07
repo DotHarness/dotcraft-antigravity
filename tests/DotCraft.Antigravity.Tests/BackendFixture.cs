@@ -26,11 +26,11 @@ internal sealed class BackendFixture : IAsyncDisposable
         "DotCraft.Antigravity.FakeCli" + (OperatingSystem.IsWindows() ? ".exe" : ""));
 
     public BackendFixture(bool allowAiCredits = false, int idleTimeoutSeconds = 10, int requestTimeoutSeconds = 30,
-        TimeProvider? clock = null, bool showQuota = false)
+        TimeProvider? clock = null)
     {
         _settings = AntigravitySettings.Read(JsonSerializer.SerializeToElement(new
         {
-            executablePath = Executable, idleTimeoutSeconds, allowAiCredits, requestTimeoutSeconds, showQuota
+            executablePath = Executable, idleTimeoutSeconds, allowAiCredits, requestTimeoutSeconds
         }));
         _clock = clock;
         Start();

@@ -6,7 +6,6 @@ using DotCraft.Agents;
 namespace DotCraft.Antigravity;
 
 internal sealed class AntigravityUsage(
-    AntigravitySettings settings,
     string root,
     AntigravityProfile profile,
     AntigravityLimits limits,
@@ -25,10 +24,6 @@ internal sealed class AntigravityUsage(
         CancellationToken ct,
         Func<CancellationToken, Task<ProviderAuthenticationStatus>> getStatusUnderGate)
     {
-        ct.ThrowIfCancellationRequested();
-        if (!settings.ShowQuota)
-            return WithPassiveStatus(null);
-
         await profile.AccountGate.WaitAsync(ct);
         try
         {

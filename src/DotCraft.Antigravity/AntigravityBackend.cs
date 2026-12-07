@@ -60,7 +60,7 @@ internal sealed class AntigravityBackend : IAsyncDisposable
         _toolBatchWindow = toolBatchWindow ?? AntigravityRun.DefaultToolBatchWindow;
         _limits = new AntigravityLimits(_clock);
         _stopping = CancellationTokenSource.CreateLinkedTokenSource(stopping);
-        _usage = new AntigravityUsage(settings, root, _profile, _limits, _clock);
+        _usage = new AntigravityUsage(root, _profile, _limits, _clock);
         _processExitHandler = static (_, _) => AntigravityProcess.TerminateTrackedProcesses();
         AppDomain.CurrentDomain.ProcessExit += _processExitHandler;
 

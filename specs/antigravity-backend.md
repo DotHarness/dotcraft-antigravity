@@ -2,9 +2,9 @@
 
 | Field | Value |
 |---|---|
-| Version | 1.0.0 |
+| Version | 0.3.5 |
 | Status | Living |
-| Date | 2026-12-03 |
+| Date | 2026-12-07 |
 
 ## Ownership
 
@@ -58,12 +58,12 @@ Verify each platform, architecture and CLI version with the official CLI in a se
 
 ## Quota, early failure detection and usage
 
-- When `showQuota` is enabled and the provider is signed in, the usage endpoint reads subscription windows with official `agy usage --json` (CLI 1.5.22+) in the same profile. The plugin never copies credentials to a second CLI home. It caches the snapshot in memory for five minutes, serializes the query with account changes and clears the snapshot when signing in or out. Errors observed from model requests remain available even when quota querying is off. Account quota is separate from per-turn ACP token accounting.
+- The usage endpoint reads subscription windows by default for signed-in providers running CLI 1.5.22 or newer, using official `agy usage --json` in the same profile. The plugin never copies credentials to a second CLI home. It caches the snapshot in memory for five minutes, serializes the query with account changes and clears the snapshot when signing in or out. Limit errors observed from model requests remain available when subscription windows are unavailable. Account quota is separate from per-turn ACP token accounting.
 - Error messages from `result.error`, `stderr` and the worker's own log classify `RESOURCE_EXHAUSTED` / `Individual quota reached` (`quota_reached`), `AI credits balance is too low` (`credits_exhausted`) and `VALIDATION_REQUIRED` (`validation_required` with extracted `https://accounts.google.com/...` verification link), updating account limit state to avoid retry loops and surfacing banners in Desktop.
 
 ## Desktop module
 
-The Desktop module adds `composer.before` exclusively for providers with `backendId === "antigravity"` to show quota-reached, AI-credits-exhausted and Google account verification banners using `provider/auth/usage`. The module reads local status on mount and turn completion or failure, without periodic polling.
+The Desktop module adds `composer.before` exclusively for providers with `backendId === "antigravity"` to show quota-reached, AI-credits-exhausted and Google account verification banners using `provider/auth/usage`. The module checks usage on mount and turn completion or failure, without periodic polling.
 
 ## Run lifetime
 
