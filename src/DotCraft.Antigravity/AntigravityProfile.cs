@@ -1,19 +1,42 @@
+using System.Diagnostics;
 using System.Text.Json.Nodes;
 using DotCraft.Agents;
 
 namespace DotCraft.Antigravity;
 
-internal sealed class AntigravityProfile(AntigravitySettings settings, string root) : IDisposable
+internal sealed class AntigravityProfile
 {
     public const string UnsupportedCode = "Antigravity.ProfileIsolationUnsupported";
+    public const string AccountBusyCode = "Antigravity.AccountBusy";
     private const string UnsupportedHint =
         "Isolated sign-in requires Antigravity CLI 1.5.18 or newer in the 1.x series.";
+    private const string AccountBusyHint =
+        "Another DotCraft host is currently signing in or out of this Antigravity profile.";
     private static readonly Version MinimumCliVersion = new(1, 5, 18);
+    private static readonly TimeSpan AccountLockTimeout = TimeSpan.FromSeconds(5);
 
-    private readonly string _home = Path.Combine(root, "cli-profile");
+    private readonly AntigravitySettings _settings;
+    private readonly string _profileRoot;
+    private readonly string _workRoot;
+    private readonly string _home;
+    private readonly string _accountLockPath;
+    private readonly string _settingsLockPath;
+    private readonly string _epochPath;
     private const string AppDataDirectory = "antigravity-cli";
     private (string Path, long Bytes, DateTime Modified)? _versionFingerprint;
-    private FileStream? _profileLease;
+    private string _observedEpoch;
+
+    public AntigravityProfile(AntigravitySettings settings, string profileRoot, string workRoot)
+    {
+        _settings = settings;
+        _profileRoot = profileRoot;
+        _workRoot = workRoot;
+        _home = Path.Combine(profileRoot, "cli-profile");
+        _accountLockPath = Path.Combine(profileRoot, "account.lock");
+        _settingsLockPath = Path.Combine(profileRoot, "settings.lock");
+        _epochPath = Path.Combine(profileRoot, "account-epoch");
+        _observedEpoch = ReadEpoch(_epochPath, fallback: string.Empty);
+    }
 
     private string GeminiDirectory => Path.Combine(_home, ".gemini");
     public string CliDirectory => Path.Combine(GeminiDirectory, AppDataDirectory);
@@ -25,21 +48,12 @@ internal sealed class AntigravityProfile(AntigravitySettings settings, string ro
 
     public async Task<string> RequireExecutableAsync(CancellationToken ct)
     {
-        var (executable, found) = AntigravityEnvironment.ResolveExecutable(settings.ExecutablePath);
+        var (executable, found) = AntigravityEnvironment.ResolveExecutable(_settings.ExecutablePath);
         if (!found)
         {
             _versionFingerprint = null;
             CliVersion = null;
             throw new ProviderAuthenticationException("Antigravity.CliNotFound", AntigravityAccount.InstallHint);
-        }
-
-        try
-        {
-            _profileLease ??= File.Open(Path.Combine(root, "cli-profile.lock"), FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None);
-        }
-        catch (IOException)
-        {
-            throw new ProviderAuthenticationException("Antigravity.ProfileInUse", "Another DotCraft host is using this Antigravity profile.");
         }
 
         var info = new FileInfo(executable);
@@ -48,7 +62,7 @@ internal sealed class AntigravityProfile(AntigravitySettings settings, string ro
         {
             _versionFingerprint = null;
             CliVersion = null;
-            await using var directory = new PrivateDirectory(root, "account-version-");
+            await using var directory = new PrivateDirectory(_workRoot, "account-version-");
             await using var process = new AntigravityProcess(
                 info.FullName, directory.EnsureSubdirectory("work"), ["--version"], BuildEnvironment());
             var (exitCode, stdout, _) = await process.ReadToExitAsync(ct);
@@ -67,12 +81,41 @@ internal sealed class AntigravityProfile(AntigravitySettings settings, string ro
         return info.FullName;
     }
 
+    public Task<IAsyncDisposable> AcquireAccountLockAsync(CancellationToken ct) =>
+        AcquireFileLockAsync(_accountLockPath, AccountLockTimeout, ct);
+
+    public bool ConsumeAccountEpochChange()
+    {
+        var current = ReadEpoch(_epochPath, _observedEpoch);
+        if (string.Equals(current, _observedEpoch, StringComparison.Ordinal))
+            return false;
+
+        _observedEpoch = current;
+        return true;
+    }
+
+    public void AdvanceAccountEpoch()
+    {
+        EnsurePrivateDirectory(_profileRoot);
+        if (IsPathLink(new FileInfo(_epochPath)))
+            throw new IOException("The Antigravity account epoch file cannot be a link.");
+
+        var next = Guid.NewGuid().ToString("N");
+        var temporary = _epochPath + "." + Guid.NewGuid().ToString("N") + ".tmp";
+        try
+        {
+            File.WriteAllText(temporary, next);
+            File.Move(temporary, _epochPath, overwrite: true);
+            _observedEpoch = next;
+        }
+        finally
+        {
+            File.Delete(temporary);
+        }
+    }
+
     public async Task PrepareAsync(CancellationToken ct)
     {
-        EnsurePrivateDirectory(_home);
-        EnsurePrivateDirectory(GeminiDirectory);
-        EnsurePrivateDirectory(CliDirectory);
-
         var path = Path.Combine(CliDirectory, "settings.json");
         var json = new JsonObject
         {
@@ -82,16 +125,26 @@ internal sealed class AntigravityProfile(AntigravitySettings settings, string ro
             ["enableTerminalSandbox"] = false,
             ["disableSlashCommands"] = true,
             ["enableJsonHooks"] = false,
-            ["useG1Credits"] = settings.AllowAiCredits,
+            ["useG1Credits"] = _settings.AllowAiCredits,
             ["permissions"] = new JsonObject
             {
                 ["allow"] = new JsonArray("mcp(dotcraft/*)"),
                 ["deny"] = new JsonArray("command(*)", "read_file(*)", "write_file(*)", "read_url(*)", "execute_url(*)")
             }
         }.ToJsonString(AntigravityJson.Pretty);
+
+        if (await TryMatchesSettingsAsync(path, json, ct))
+            return;
+
+        await using var _ = await AcquireFileLockAsync(_settingsLockPath, timeout: null, ct);
+        EnsurePrivateDirectory(_profileRoot);
+        EnsurePrivateDirectory(_home);
+        EnsurePrivateDirectory(GeminiDirectory);
+        EnsurePrivateDirectory(CliDirectory);
+
         if (File.Exists(path))
         {
-            if (new FileInfo(path).LinkTarget is not null)
+            if (IsPathLink(new FileInfo(path)))
                 throw new IOException("The Antigravity profile settings cannot be a link.");
             if (await File.ReadAllTextAsync(path, ct) == json)
                 return;
@@ -112,13 +165,105 @@ internal sealed class AntigravityProfile(AntigravitySettings settings, string ro
     public Dictionary<string, string> BuildEnvironment(IReadOnlyDictionary<string, string>? overrides = null) =>
         AntigravityEnvironment.BuildChildEnvironment(_home, overrides);
 
-    public void Dispose() => _profileLease?.Dispose();
+    private async Task<bool> TryMatchesSettingsAsync(string path, string expected, CancellationToken ct)
+    {
+        if (!Directory.Exists(CliDirectory) || !File.Exists(path))
+            return false;
+
+        EnsureNotLink(_profileRoot);
+        EnsureNotLink(_home);
+        EnsureNotLink(GeminiDirectory);
+        EnsureNotLink(CliDirectory);
+        if (IsPathLink(new FileInfo(path)))
+            throw new IOException("The Antigravity profile settings cannot be a link.");
+
+        try
+        {
+            await using var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+            using var reader = new StreamReader(stream);
+            return await reader.ReadToEndAsync(ct) == expected;
+        }
+        catch (IOException)
+        {
+            return false;
+        }
+    }
+
+    private async Task<IAsyncDisposable> AcquireFileLockAsync(
+        string lockPath,
+        TimeSpan? timeout,
+        CancellationToken ct)
+    {
+        EnsurePrivateDirectory(_profileRoot);
+        var started = Stopwatch.GetTimestamp();
+        while (true)
+        {
+            ct.ThrowIfCancellationRequested();
+            if (IsPathLink(new FileInfo(lockPath)))
+                throw new IOException("The Antigravity profile lock cannot be a link.");
+
+            try
+            {
+                var stream = new FileStream(lockPath, FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None);
+                return new FileLockLease(stream);
+            }
+            catch (IOException)
+            {
+                if (timeout is { } limit && Stopwatch.GetElapsedTime(started) >= limit)
+                    throw new ProviderAuthenticationException(AccountBusyCode, AccountBusyHint);
+                await Task.Delay(25, ct);
+            }
+        }
+    }
+
+    private static string ReadEpoch(string path, string fallback)
+    {
+        for (var attempt = 0; attempt < 3; attempt++)
+        {
+            try
+            {
+                var info = new FileInfo(path);
+                if (!info.Exists || IsPathLink(info))
+                    return string.Empty;
+
+                using var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+                using var reader = new StreamReader(stream);
+                return reader.ReadToEnd().Trim();
+            }
+            catch (Exception ex) when (ex is FileNotFoundException or DirectoryNotFoundException)
+            {
+                return string.Empty;
+            }
+            catch (IOException) when (attempt < 2)
+            {
+                Thread.Sleep(10);
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                return fallback;
+            }
+        }
+
+        return fallback;
+    }
+
+    private static bool IsPathLink(FileSystemInfo entry) =>
+        entry.Exists && (entry.LinkTarget is not null || PrivateDirectory.IsLink(entry));
+
+    private static void EnsureNotLink(string path)
+    {
+        if (IsPathLink(new DirectoryInfo(path)))
+            throw new IOException("The Antigravity profile directory cannot be a link.");
+    }
 
     private static void EnsurePrivateDirectory(string path)
     {
-        var directory = new DirectoryInfo(path);
-        if (directory.LinkTarget is not null)
-            throw new IOException("The Antigravity profile directory cannot be a link.");
+        EnsureNotLink(path);
         PrivateDirectory.Create(path);
+    }
+
+    private sealed class FileLockLease(FileStream stream) : IAsyncDisposable
+    {
+        public ValueTask DisposeAsync() => stream.DisposeAsync();
     }
 }

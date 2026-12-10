@@ -51,11 +51,12 @@ internal sealed class AntigravityBackend : IAsyncDisposable
         string root,
         CancellationToken stopping = default,
         TimeProvider? clock = null,
-        TimeSpan? toolBatchWindow = null)
+        TimeSpan? toolBatchWindow = null,
+        string? profileRoot = null)
     {
         _settings = settings;
         _root = root;
-        _profile = new(settings, root);
+        _profile = new(settings, profileRoot ?? root, root);
         _clock = clock ?? TimeProvider.System;
         _toolBatchWindow = toolBatchWindow ?? AntigravityRun.DefaultToolBatchWindow;
         _limits = new AntigravityLimits(_clock);
@@ -73,6 +74,7 @@ internal sealed class AntigravityBackend : IAsyncDisposable
 
     private async Task CheckReadyAsync(AntigravityAccount account, AntigravityRequest request, CancellationToken ct)
     {
+        await account.SyncAccountEpochUnderGateAsync();
         _limits.ThrowIfBlocked();
 
         var identity = ProviderRequestContextScope.Current?.CurrentIdentity;
@@ -468,7 +470,6 @@ internal sealed class AntigravityBackend : IAsyncDisposable
         try
         {
             await StopRunsAsync(preserveSessions: true);
-            _profile.Dispose();
         }
         finally { _profile.AccountGate.Release(); }
         _stopping.Dispose();

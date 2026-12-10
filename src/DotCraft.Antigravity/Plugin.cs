@@ -11,7 +11,7 @@ public sealed class Plugin : IDotCraftPlugin
         cancellationToken.ThrowIfCancellationRequested();
         var settings = AntigravitySettings.Read(context.Settings);
         var root = AntigravitySessions.WorkspaceRoot(context.DataRoot, context.WorkspaceRoot);
-        var backend = new AntigravityProviders(settings, root, context.Lifetime.Stopping);
+        var backend = new AntigravityProviders(settings, context.DataRoot, root, context.Lifetime.Stopping);
         context.Lifetime.OwnAsync(backend);
         context.Lifetime.Run(_ =>
         {

@@ -22,11 +22,13 @@ internal sealed class AntigravityUsage(
 
     public async Task<ProviderUsageSnapshot?> ReadAsync(
         CancellationToken ct,
+        Func<Task> syncAccountUnderGate,
         Func<CancellationToken, Task<ProviderAuthenticationStatus>> getStatusUnderGate)
     {
         await profile.AccountGate.WaitAsync(ct);
         try
         {
+            await syncAccountUnderGate();
             var cache = Volatile.Read(ref _cache);
             if (_clock.GetUtcNow() >= cache.RefreshAfter)
             {

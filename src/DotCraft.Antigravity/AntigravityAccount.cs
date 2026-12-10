@@ -85,8 +85,17 @@ internal sealed partial class AntigravityAccount(
         finally { profile.AccountGate.Release(); }
     }
 
-    internal Task<ProviderAuthenticationStatus> GetStatusUnderGateAsync(CancellationToken ct, bool forceRefresh = false) =>
-        _authCache.GetOrProbeAsync(forceRefresh, _clock, ProbeStatusAsync, ct);
+    internal async Task SyncAccountEpochUnderGateAsync()
+    {
+        if (profile.ConsumeAccountEpochChange())
+            await ResetAccountStateAsync();
+    }
+
+    internal async Task<ProviderAuthenticationStatus> GetStatusUnderGateAsync(CancellationToken ct, bool forceRefresh = false)
+    {
+        await SyncAccountEpochUnderGateAsync();
+        return await _authCache.GetOrProbeAsync(forceRefresh, _clock, ProbeStatusAsync, ct);
+    }
 
     private async Task<ProviderAuthenticationStatus> ProbeStatusAsync(CancellationToken ct)
     {
@@ -150,6 +159,7 @@ internal sealed partial class AntigravityAccount(
         await profile.AccountGate.WaitAsync(token);
         try
         {
+            await using var accountLock = await profile.AcquireAccountLockAsync(token);
             var status = await GetStatusUnderGateAsync(token, forceRefresh: true);
             if (status.IsAuthenticated)
                 return status;
@@ -157,7 +167,14 @@ internal sealed partial class AntigravityAccount(
                 throw new ProviderAuthenticationException(status.FailureCode!, status.FailureMessage!);
 
             await ResetAccountStateAsync();
-            await SignInAsync(interaction, token);
+            try
+            {
+                await SignInAsync(interaction, token);
+            }
+            finally
+            {
+                profile.AdvanceAccountEpoch();
+            }
             return await _authCache.GetOrProbeAsync(true, _clock, VerifySignInAsync, token);
         }
         finally { profile.AccountGate.Release(); }
@@ -435,11 +452,19 @@ internal sealed partial class AntigravityAccount(
         await profile.AccountGate.WaitAsync(token);
         try
         {
+            await using var accountLock = await profile.AcquireAccountLockAsync(token);
             var executable = await profile.RequireExecutableAsync(token);
             await profile.PrepareAsync(token);
             await ResetAccountStateAsync();
-            await using var dir = new PrivateDirectory(root, "account-logout-");
-            await RunAccountAcpAsync(executable, dir.EnsureSubdirectory("work"), signOut: true, token);
+            try
+            {
+                await using var dir = new PrivateDirectory(root, "account-logout-");
+                await RunAccountAcpAsync(executable, dir.EnsureSubdirectory("work"), signOut: true, token);
+            }
+            finally
+            {
+                profile.AdvanceAccountEpoch();
+            }
 
             var status = await GetStatusUnderGateAsync(token, forceRefresh: true);
             if (status.FailureCode == AntigravityLimits.SuspendedCode)
@@ -496,7 +521,7 @@ internal sealed partial class AntigravityAccount(
     public async Task<ProviderUsageSnapshot?> ReadUsageAsync(CancellationToken ct)
     {
         using var stopping = CancellationTokenSource.CreateLinkedTokenSource(ct, backendStopping, providerStopping);
-        return await usage.ReadAsync(stopping.Token, token => GetStatusUnderGateAsync(token));
+        return await usage.ReadAsync(stopping.Token, SyncAccountEpochUnderGateAsync, token => GetStatusUnderGateAsync(token));
     }
 
     private sealed class AccountAcpHandler : IAcpClientHandler;

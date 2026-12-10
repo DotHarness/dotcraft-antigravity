@@ -410,6 +410,85 @@ public sealed class BackendAccountTests
         Assert.True((await auth.LoginAsync("cli", new Interaction("good-code"), default)).IsAuthenticated);
     }
 
+    [Fact]
+    public async Task SharedProviderProfileSharesSignInAcrossWorkspacesAndPropagatesLogout()
+    {
+        var sharedProfile = Path.Combine(Path.GetTempPath(), "dotcraft-agy-shared-profile-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(sharedProfile);
+        try
+        {
+            await File.WriteAllTextAsync(Path.Combine(sharedProfile, "fake-account.json"), "{\"authenticated\":false}");
+            await using var workspaceA = new BackendFixture(profileRoot: sharedProfile);
+            await using var workspaceB = new BackendFixture(profileRoot: sharedProfile);
+
+            var authA = Assert.IsAssignableFrom<IProviderAuthenticator>(workspaceA.Provider);
+            var authB = Assert.IsAssignableFrom<IProviderAuthenticator>(workspaceB.Provider);
+            var usageA = Assert.IsAssignableFrom<IProviderUsageReader>(workspaceA.Provider);
+            var usageB = Assert.IsAssignableFrom<IProviderUsageReader>(workspaceB.Provider);
+
+            Assert.False((await authA.GetStatusAsync(default)).IsAuthenticated);
+            Assert.False((await authB.GetStatusAsync(default)).IsAuthenticated);
+
+            Assert.True((await authA.LoginAsync("cli", new Interaction("good-code"), default)).IsAuthenticated);
+            Assert.True((await authB.GetStatusAsync(default)).IsAuthenticated);
+
+            var chatA = workspaceA.Client.GetResponseAsync([new(ChatRole.User, "hello from A")]);
+            var chatB = workspaceB.Client.GetResponseAsync([new(ChatRole.User, "hello from B")]);
+            await Task.WhenAll(chatA, chatB);
+            Assert.NotNull(await usageA.ReadAsync(default));
+            Assert.NotNull(await usageB.ReadAsync(default));
+
+            var sharedHome = Path.Combine(sharedProfile, "cli-profile");
+            Assert.All(workspaceA.Files("started-*.json").Concat(workspaceB.Files("started-*.json")), invocation =>
+                Assert.Equal(sharedHome, invocation.GetProperty("home").GetString()));
+
+            await authB.LogoutAsync(default);
+            Assert.False((await authA.GetStatusAsync(default)).IsAuthenticated);
+            Assert.Null(await usageA.ReadAsync(default));
+            Assert.All(workspaceA.ChatPids, pid => Assert.False(BackendFixture.IsAlive(pid)));
+        }
+        finally
+        {
+            if (Directory.Exists(sharedProfile))
+                Directory.Delete(sharedProfile, true);
+        }
+    }
+
+    [Fact]
+    public async Task ConcurrentLoginAcrossWorkspacesReportsAccountBusyUntilReleased()
+    {
+        var sharedProfile = Path.Combine(Path.GetTempPath(), "dotcraft-agy-busy-profile-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(sharedProfile);
+        try
+        {
+            await File.WriteAllTextAsync(Path.Combine(sharedProfile, "fake-account.json"), "{\"authenticated\":false}");
+            await using var workspaceA = new BackendFixture(profileRoot: sharedProfile);
+            await using var workspaceB = new BackendFixture(profileRoot: sharedProfile);
+
+            var authA = Assert.IsAssignableFrom<IProviderAuthenticator>(workspaceA.Provider);
+            var authB = Assert.IsAssignableFrom<IProviderAuthenticator>(workspaceB.Provider);
+            var pending = new HangingInteraction();
+            using var cancelA = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+            var loginA = authA.LoginAsync("cli", pending, cancelA.Token);
+
+            await pending.CodeRequested.Task.WaitAsync(cancelA.Token);
+            var busy = await Assert.ThrowsAsync<ProviderAuthenticationException>(
+                () => authB.LoginAsync("cli", new Interaction("good-code"), default));
+            Assert.Equal(AntigravityProfile.AccountBusyCode, busy.Code);
+
+            await cancelA.CancelAsync();
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(() => loginA);
+
+            Assert.True((await authB.LoginAsync("cli", new Interaction("good-code"), default)).IsAuthenticated);
+            Assert.True((await authA.GetStatusAsync(default)).IsAuthenticated);
+        }
+        finally
+        {
+            if (Directory.Exists(sharedProfile))
+                Directory.Delete(sharedProfile, true);
+        }
+    }
+
     private sealed class ManualClock : TimeProvider
     {
         private DateTimeOffset _now = new(2026, 1, 1, 0, 0, 0, TimeSpan.Zero);

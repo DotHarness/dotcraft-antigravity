@@ -4,7 +4,7 @@ using DotCraft.Sessions;
 
 namespace DotCraft.Antigravity;
 
-internal sealed class AntigravityProviders(AntigravitySettings settings, string workspaceRoot, CancellationToken stopping)
+internal sealed class AntigravityProviders(AntigravitySettings settings, string dataRoot, string workspaceRoot, CancellationToken stopping)
     : IModelBackendSource, IModelBackend, ITurnLifecycleContributor, IAsyncDisposable
 {
     private readonly CancellationTokenSource _stopping = CancellationTokenSource.CreateLinkedTokenSource(stopping);
@@ -19,6 +19,10 @@ internal sealed class AntigravityProviders(AntigravitySettings settings, string 
         Path.Combine(Path.GetDirectoryName(workspaceRoot)!,
             AntigravityRequest.Hash(string.Join('\0', Path.GetFileName(workspaceRoot), providerId))[..32]);
 
+    internal static string ProfileRoot(string dataRoot, string providerId) =>
+        Path.Combine(dataRoot, "profiles",
+            AntigravityRequest.Hash(providerId.Trim().ToLowerInvariant())[..32]);
+
     public IModelProvider CreateProvider(ModelBackendContext context)
     {
         var id = context.Runtime.ProviderId;
@@ -27,7 +31,11 @@ internal sealed class AntigravityProviders(AntigravitySettings settings, string 
             Stopping.ThrowIfCancellationRequested();
             if (!_providers.TryGetValue(id, out var entry))
             {
-                var backend = new AntigravityBackend(settings, ProviderRoot(workspaceRoot, id), Stopping);
+                var backend = new AntigravityBackend(
+                    settings,
+                    ProviderRoot(workspaceRoot, id),
+                    Stopping,
+                    profileRoot: ProfileRoot(dataRoot, id));
                 entry = (backend, backend.SuperviseAsync(Stopping));
                 _providers.Add(id, entry);
             }

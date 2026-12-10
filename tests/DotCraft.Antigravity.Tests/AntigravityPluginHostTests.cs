@@ -20,15 +20,8 @@ public sealed class AntigravityPluginHostTests
         var workspace = Path.Combine(root, "workspace");
         var userData = Path.Combine(root, "user-data");
         const string id = "antigravity";
-        var source = Path.Combine(AppContext.BaseDirectory, "antigravity-plugin");
+        CopyPackagedPlugin(workspace, id);
         var destination = Path.Combine(workspace, ".craft", "plugins", id);
-
-        foreach (var file in Directory.EnumerateFiles(source, "*", SearchOption.AllDirectories))
-        {
-            var path = Path.Combine(destination, Path.GetRelativePath(source, file));
-            Directory.CreateDirectory(Path.GetDirectoryName(path)!);
-            File.Copy(file, path);
-        }
 
         var parsed = PluginManifestParser.Load(destination);
         Assert.NotNull(parsed.Manifest?.Dotnet);
@@ -45,22 +38,11 @@ public sealed class AntigravityPluginHostTests
             Providers = new() { ["ag"] = new() { BackendId = id }, ["ag2"] = new() { BackendId = id } }
         };
 
-        var builder = Host.CreateApplicationBuilder();
-        builder.Logging.ClearProviders();
-        builder.Services.AddDotCraftRuntime(new() { Config = config, WorkspacePath = workspace, UserDataPath = userData });
-        builder.Services.AddSingleton<IConfigSchemaProvider>(new EmptySchema());
-        builder.Services.AddSingleton<IConfigDescriptorRegistry>(new EmptySchema());
-
-        var host = builder.Build();
+        var host = BuildHost(config, workspace, userData);
         try
         {
-            await host.StartAsync();
+            await StartAndEnableAsync(host, id);
             var runtime = host.Services.GetRequiredService<IDotNetExtensionRuntimeCoordinator>();
-            await runtime.TrustAsync(id);
-            await runtime.SetEnabledAsync(id, true);
-
-            var active = Assert.Single(runtime.Snapshot.Plugins, p => p.PluginId == id);
-            Assert.True(active.State == DotNetExtensionRuntimeState.Active, string.Join(" | ", active.Blockers.Select(b => b.Message)));
 
             var resolver = host.Services.GetRequiredService<ModelBackendResolver>();
             var descriptor = Assert.Single(resolver.GetBackends(), b => b.Id == id);
@@ -88,10 +70,124 @@ public sealed class AntigravityPluginHostTests
         }
         finally
         {
-            await host.StopAsync();
-            await ((IAsyncDisposable)host).DisposeAsync();
+            await StopAndDisposeHostAsync(host);
             Directory.Delete(root, true);
         }
+    }
+
+    [Fact]
+    public async Task PackagedBackendSharesProviderProfileAcrossTwoWorkspaces()
+    {
+        var root = Path.Combine(Path.GetTempPath(), "antigravity-plugin-shared-host-" + Guid.NewGuid().ToString("N"));
+        var workspaceA = Path.Combine(root, "workspace-a");
+        var workspaceB = Path.Combine(root, "workspace-b");
+        var userData = Path.Combine(root, "user-data");
+        const string id = "antigravity";
+
+        CopyPackagedPlugin(workspaceA, id);
+        CopyPackagedPlugin(workspaceB, id);
+
+        Directory.CreateDirectory(userData);
+        await File.WriteAllTextAsync(
+            Path.Combine(userData, PluginConfigStore.FileName),
+            JsonSerializer.Serialize(new Dictionary<string, object> { [id] = new { executablePath = BackendFixture.Executable } }));
+
+        var profileRoot = AntigravityProviders.ProfileRoot(Path.Combine(userData, "plugin-data", id), "ag");
+        Directory.CreateDirectory(profileRoot);
+        await File.WriteAllTextAsync(Path.Combine(profileRoot, "fake-account.json"), "{\"authenticated\":false}");
+
+        var config = new AppConfig
+        {
+            GlobalConfigPath = Path.Combine(userData, "config.json"),
+            Providers = new() { ["ag"] = new() { BackendId = id } }
+        };
+
+        var hostA = BuildHost(config, workspaceA, userData);
+        var hostB = BuildHost(config, workspaceB, userData);
+        try
+        {
+            await StartAndEnableAsync(hostA, id);
+            await StartAndEnableAsync(hostB, id);
+
+            var authA = GetAuthenticator(hostA, config, "ag");
+            var authB = GetAuthenticator(hostB, config, "ag");
+
+            Assert.False((await authA.GetStatusAsync(default)).IsAuthenticated);
+            Assert.False((await authB.GetStatusAsync(default)).IsAuthenticated);
+
+            var signedIn = await authA.LoginAsync("cli", new CodeInteraction("good-code"), default);
+            Assert.True(signedIn.IsAuthenticated);
+            Assert.True((await authB.GetStatusAsync(default)).IsAuthenticated);
+
+            using var clientA = hostA.Services.GetRequiredService<ChatClientRegistry>().GetChatClient(config, "ag", "gemini-4-neon");
+            using var clientB = hostB.Services.GetRequiredService<ChatClientRegistry>().GetChatClient(config, "ag", "gemini-4-neon");
+            var replies = await Task.WhenAll(
+                clientA.GetResponseAsync([new(ChatRole.User, "hello A")]).WaitAsync(TimeSpan.FromSeconds(15)),
+                clientB.GetResponseAsync([new(ChatRole.User, "hello B")]).WaitAsync(TimeSpan.FromSeconds(15)));
+            Assert.All(replies, reply => Assert.Equal(ChatFinishReason.Stop, reply.FinishReason));
+
+            await authB.LogoutAsync(default);
+            Assert.False((await authA.GetStatusAsync(default)).IsAuthenticated);
+        }
+        finally
+        {
+            await StopAndDisposeHostAsync(hostA);
+            await StopAndDisposeHostAsync(hostB);
+            if (Directory.Exists(root))
+                Directory.Delete(root, true);
+        }
+    }
+
+    private static void CopyPackagedPlugin(string workspace, string id)
+    {
+        var source = Path.Combine(AppContext.BaseDirectory, "antigravity-plugin");
+        var destination = Path.Combine(workspace, ".craft", "plugins", id);
+        foreach (var file in Directory.EnumerateFiles(source, "*", SearchOption.AllDirectories))
+        {
+            var path = Path.Combine(destination, Path.GetRelativePath(source, file));
+            Directory.CreateDirectory(Path.GetDirectoryName(path)!);
+            File.Copy(file, path);
+        }
+    }
+
+    private static IHost BuildHost(AppConfig config, string workspace, string userData)
+    {
+        var builder = Host.CreateApplicationBuilder();
+        builder.Logging.ClearProviders();
+        builder.Services.AddDotCraftRuntime(new() { Config = config, WorkspacePath = workspace, UserDataPath = userData });
+        builder.Services.AddSingleton<IConfigSchemaProvider>(new EmptySchema());
+        builder.Services.AddSingleton<IConfigDescriptorRegistry>(new EmptySchema());
+        return builder.Build();
+    }
+
+    private static async Task StartAndEnableAsync(IHost host, string id)
+    {
+        await host.StartAsync();
+        var runtime = host.Services.GetRequiredService<IDotNetExtensionRuntimeCoordinator>();
+        await runtime.TrustAsync(id);
+        await runtime.SetEnabledAsync(id, true);
+        var active = Assert.Single(runtime.Snapshot.Plugins, p => p.PluginId == id);
+        Assert.True(active.State == DotNetExtensionRuntimeState.Active, string.Join(" | ", active.Blockers.Select(b => b.Message)));
+    }
+
+    private static IProviderAuthenticator GetAuthenticator(IHost host, AppConfig config, string providerId)
+    {
+        var resolver = host.Services.GetRequiredService<ModelBackendResolver>();
+        return Assert.IsAssignableFrom<IProviderAuthenticator>(resolver
+            .Resolve(ModelProviderResolver.ResolveProvider(config, providerId))
+            .GetService(typeof(IProviderAuthenticator)));
+    }
+
+    private static async Task StopAndDisposeHostAsync(IHost host)
+    {
+        await host.StopAsync();
+        await ((IAsyncDisposable)host).DisposeAsync();
+    }
+
+    private sealed class CodeInteraction(string code) : IProviderLoginInteraction
+    {
+        public ValueTask NotifyAsync(ProviderLoginEvent notification, CancellationToken cancellationToken) => ValueTask.CompletedTask;
+        public Task<string> PromptAsync(ProviderLoginPrompt prompt, CancellationToken cancellationToken) => Task.FromResult(code);
     }
 
     private static async Task CheckProviderIsolationAsync(IServiceProvider services, AppConfig config, ModelBackendResolver resolver)
