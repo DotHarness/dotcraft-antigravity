@@ -67,7 +67,7 @@ internal sealed class AntigravityMcpServer(
             server.Listen(IPAddress.Loopback, 0);
             server.Limits.MaxRequestBodySize = 16 * 1024 * 1024;
         });
-        builder.Services.AddMcpServer(options => options.ServerInfo = new() { Name = AntigravityTools.ServerName, Version = "0.5.0" })
+        builder.Services.AddMcpServer(options => options.ServerInfo = new() { Name = AntigravityTools.ServerName, Version = "0.6.0" })
             .WithHttpTransport(options => options.SessionMode = HttpServerSessionMode.Stateless)
             .WithListToolsHandler((_, _) => ValueTask.FromResult(new ListToolsResult { Tools = declaredTools }))
             .WithCallToolHandler(CallAsync);
