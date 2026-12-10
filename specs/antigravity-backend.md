@@ -2,7 +2,7 @@
 
 | Field | Value |
 |---|---|
-| Version | 0.4.0 |
+| Version | 0.5.0 |
 | Status | Living |
 | Date | 2026-12-10 |
 
