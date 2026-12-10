@@ -34,6 +34,7 @@ internal sealed class AntigravityMcpServer(
     };
 
     private readonly ConcurrentDictionary<string, TaskCompletionSource<CallToolResult>> _pending = new(StringComparer.Ordinal);
+    private readonly ConcurrentDictionary<string, byte> _discovered = new(StringComparer.Ordinal);
     private WebApplication? _app;
 
     public string Address { get; private set; } = string.Empty;
@@ -42,6 +43,12 @@ internal sealed class AntigravityMcpServer(
     public async Task StartAsync(CancellationToken ct)
     {
         var declaredTools = tools.ProtocolTools;
+        if (tools.HasSearch)
+        {
+            if (tools.Contains(AntigravityDeferredTools.CallName))
+                throw new InvalidOperationException("Antigravity.ToolCollision: The discovered tool entry point name is reserved.");
+            declaredTools.Add(AntigravityDeferredTools.CallTool);
+        }
         if (historyDirectory is not null)
         {
             if (tools.Contains(AntigravityHandoff.ToolName))
@@ -82,13 +89,25 @@ internal sealed class AntigravityMcpServer(
             .Addresses.Single() + "/mcp";
     }
 
-    public void Complete(string callId, object? result, bool isError = false)
+    public bool IsDeclaredTool(string name) =>
+        tools.Contains(name) || tools.HasSearch && name == AntigravityDeferredTools.CallName ||
+        historyDirectory is not null && name == AntigravityHandoff.ToolName;
+
+    public void Activate(IReadOnlyList<AIFunctionDeclaration> discovered)
     {
-        if (!_pending.TryRemove(callId, out var pending)
-            || !pending.TrySetResult(AntigravityContent.McpResult(result, isError)))
-        {
+        foreach (var tool in discovered)
+            _discovered.TryAdd(tool.Name, 0);
+    }
+
+    public void ResetDiscoveredTools() => _discovered.Clear();
+
+    public void Complete(string callId, object? result, bool isError = false, IReadOnlyList<AIFunctionDeclaration>? discoveries = null)
+    {
+        var response = AntigravityContent.McpResult(result, isError);
+        if (discoveries is not null)
+            response.Content.Add(AntigravityDeferredTools.Describe(discoveries));
+        if (!_pending.TryRemove(callId, out var pending) || !pending.TrySetResult(response))
             throw new InvalidDataException($"Antigravity.ToolResult: Unknown or duplicate tool result '{callId}'.");
-        }
     }
 
     private async ValueTask<CallToolResult> CallAsync(RequestContext<CallToolRequestParams> context, CancellationToken ct)
@@ -100,22 +119,39 @@ internal sealed class AntigravityMcpServer(
             return await ReadHistoryAsync(historyDirectory, request.Arguments, linked.Token);
         }
 
-        if (request is null || !tools.Contains(request.Name))
+        if (request is null || !IsDeclaredTool(request.Name))
             throw new McpProtocolException("Declared DotCraft tool is required.", McpErrorCode.InvalidParams);
 
-        var callId = $"agy_{Guid.NewGuid():N}";
+        string name;
         var arguments = new Dictionary<string, object?>(StringComparer.Ordinal);
-        if (request.Arguments is not null)
+        if (request.Name == AntigravityDeferredTools.CallName && tools.HasSearch)
         {
-            foreach (var (key, value) in request.Arguments)
-                arguments[key] = value.Clone();
+            if (request.Arguments is not { } envelope ||
+                !envelope.TryGetValue("name", out var target) || target.ValueKind != JsonValueKind.String ||
+                target.GetString() is not { } discovered || !_discovered.ContainsKey(discovered) ||
+                !envelope.TryGetValue("arguments", out var inputs) || inputs.ValueKind != JsonValueKind.Object)
+                throw new McpProtocolException("Pass the name and arguments of a tool found by SearchTools in this turn.", McpErrorCode.InvalidParams);
+
+            name = discovered;
+            foreach (var input in inputs.EnumerateObject())
+                arguments[input.Name] = input.Value.Clone();
+        }
+        else
+        {
+            name = tools.HostName(request.Name);
+            if (request.Arguments is not null)
+            {
+                foreach (var (key, value) in request.Arguments)
+                    arguments[key] = value.Clone();
+            }
         }
 
+        var callId = $"agy_{Guid.NewGuid():N}";
         var tcs = new TaskCompletionSource<CallToolResult>(TaskCreationOptions.RunContinuationsAsynchronously);
         if (!_pending.TryAdd(callId, tcs))
             throw new McpProtocolException("Duplicate tool call ID.", McpErrorCode.InternalError);
 
-        var call = new FunctionCallContent(callId, tools.HostName(request.Name), arguments);
+        var call = new FunctionCallContent(callId, name, arguments);
         try
         {
             onToolCall(call);

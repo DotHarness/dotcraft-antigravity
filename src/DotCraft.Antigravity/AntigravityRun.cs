@@ -22,6 +22,7 @@ internal sealed class AntigravityRun : IAsyncDisposable, IAcpClientHandler
     private readonly TimeSpan _toolBatchWindow;
     private readonly TimeProvider _clock;
     private readonly CancellationTokenSource _stopping;
+    private readonly string _sessionFingerprint;
     private readonly object _state = new();
 
     private PrivateDirectory? _directory;
@@ -35,7 +36,7 @@ internal sealed class AntigravityRun : IAsyncDisposable, IAcpClientHandler
     private string _messageId = NewMessageId();
     private readonly List<AIContent> _turnContents = [];
     private readonly List<FunctionCallContent> _stagedCalls = [];
-    private string[] _awaitingCalls = [];
+    private FunctionCallContent[] _awaitingCalls = [];
     private JsonArray? _expected;
     private AntigravityCheckpoint? _interrupted;
     private AntigravityCheckpoint? _lastFinishedInput;
@@ -64,6 +65,7 @@ internal sealed class AntigravityRun : IAsyncDisposable, IAcpClientHandler
         _settings = settings;
         _limits = limits;
         _request = request;
+        _sessionFingerprint = request.ResumeFingerprint;
         _identity = identity;
         _clock = clock;
         _resumeId = resumeConversationId;
@@ -128,20 +130,26 @@ internal sealed class AntigravityRun : IAsyncDisposable, IAcpClientHandler
         JsonNode?[]? added;
         AntigravityCheckpoint? interrupted;
         PromptTurn? pending;
-        string[] callIds;
+        AntigravityRequest previous;
+        FunctionCallContent[] calls;
         lock (_state)
         {
             ThrowIfFailedLocked();
-            if (!IsWaiting || _request.ResumeFingerprint != request.ResumeFingerprint)
+            if (!IsWaiting)
+                return ResumeOutcome.Incompatible;
+            pending = AwaitingTools ? _turn : null;
+            previous = _request;
+            if (pending is null ? _sessionFingerprint != request.ResumeFingerprint :
+                previous.RelayFingerprint != request.RelayFingerprint)
                 return ResumeOutcome.Incompatible;
             interrupted = _interrupted;
             added = _expected is null ? null : request.After(_expected);
-            pending = AwaitingTools ? _turn : null;
-            callIds = _awaitingCalls;
+            calls = _awaitingCalls;
         }
 
         if (pending is not null)
         {
+            var callIds = calls.Select(call => call.CallId).ToArray();
             if (_identity?.TurnId != identity?.TurnId || added is null
                 || added.Length < callIds.Length
                 || !added.Take(callIds.Length).All(n => n?["role"]?.GetValue<string>() == "tool" && n["content"]?["CallId"] is not null))
@@ -160,11 +168,23 @@ internal sealed class AntigravityRun : IAsyncDisposable, IAcpClientHandler
             if (results.Length != callIds.Length || !callIds.ToHashSet(StringComparer.Ordinal).SetEquals(results.Select(r => r.CallId)))
                 return ResumeOutcome.Incompatible;
 
+            FunctionResultContent? completedSearch = null;
+            AIFunctionDeclaration[]? discoveries = null;
+            if (previous.ResumeFingerprint != request.ResumeFingerprint)
+            {
+                completedSearch = results.FirstOrDefault(result => result.Exception is null && calls.Any(call =>
+                    call.CallId == result.CallId && call.Name == AntigravityDeferredTools.SearchName));
+                discoveries = completedSearch is null ? null : request.Tools.AdditionsTo(previous.Tools);
+                if (discoveries is not { Length: > 0 })
+                    return ResumeOutcome.Incompatible;
+            }
+
             Task<PromptResponse>? superseded = null;
             lock (_state)
             {
                 ThrowIfFailedLocked();
                 if (!IsWaiting || _turn != pending) return ResumeOutcome.Incompatible;
+                if (discoveries is not null) _mcp!.Activate(discoveries);
                 BeginSampleLocked(request, identity);
                 StartWatchdogLocked();
                 if (guidance is not null)
@@ -182,7 +202,8 @@ internal sealed class AntigravityRun : IAsyncDisposable, IAcpClientHandler
                 lock (_state) WriteUsageLocked(pending, reply);
             }
             foreach (var result in results)
-                _mcp!.Complete(result.CallId, result.Result, result.Exception is not null);
+                _mcp!.Complete(result.CallId, result.Result, result.Exception is not null,
+                    ReferenceEquals(result, completedSearch) ? discoveries : null);
             return ResumeOutcome.Resumed;
         }
 
@@ -198,6 +219,7 @@ internal sealed class AntigravityRun : IAsyncDisposable, IAcpClientHandler
             ThrowIfFailedLocked();
             if (!IsWaiting) return ResumeOutcome.Incompatible;
             File.Delete(Path.Combine(_directory!.Path, AntigravitySessions.CheckpointFile));
+            _mcp?.ResetDiscoveredTools();
             BeginSampleLocked(request, identity);
             StartPromptLocked(blocks);
         }
@@ -287,7 +309,7 @@ internal sealed class AntigravityRun : IAsyncDisposable, IAcpClientHandler
             if (_turn is not null) return null;
             if (_interrupted is not null) return _interrupted;
             return _expected is { } history && _session?.Id is { Length: > 0 } id
-                ? AntigravityCheckpoint.Capture(id, _request.ResumeFingerprint, history)
+                ? AntigravityCheckpoint.Capture(id, _sessionFingerprint, history)
                 : null;
         }
     }
@@ -322,7 +344,7 @@ internal sealed class AntigravityRun : IAsyncDisposable, IAcpClientHandler
 
     private AntigravityCheckpoint? CaptureInterruptedLocked(PromptTurn turn) =>
         turn.Accepted && _session?.Id is { Length: > 0 } id
-            ? AntigravityCheckpoint.Capture(id, turn.Submitted.ResumeFingerprint, turn.Submitted.History,
+            ? AntigravityCheckpoint.Capture(id, _sessionFingerprint, turn.Submitted.History,
                 submittedMessageCount: turn.Submitted.Messages.Length)
             : null;
 
@@ -499,8 +521,7 @@ internal sealed class AntigravityRun : IAsyncDisposable, IAcpClientHandler
     private AntigravityAcpToolPolicy.Decision CheckTool(AntigravityAcpToolPolicy.ToolDetails details) =>
         AntigravityAcpToolPolicy.Check(details, IsDeclaredTool);
 
-    private bool IsDeclaredTool(string name) =>
-        _request.Tools.Contains(name) || _request.AllowHistoryLookup && name == AntigravityHandoff.ToolName;
+    private bool IsDeclaredTool(string name) => _mcp?.IsDeclaredTool(name) == true;
 
     private void HandleToolUpdateLocked(PromptTurn turn, ToolCallId id, AntigravityAcpToolPolicy.ToolDetails update, bool completed)
     {
@@ -556,7 +577,7 @@ internal sealed class AntigravityRun : IAsyncDisposable, IAcpClientHandler
             if (_turn is not { Stopping: false } turn || _stagedCalls.Count == 0 || _expected is not null) return;
             var calls = _stagedCalls.ToArray();
             _stagedCalls.Clear();
-            _awaitingCalls = calls.Select(call => call.CallId).ToArray();
+            _awaitingCalls = calls;
             _expected = SnapshotWithAssistant(_turnContents.Concat(calls));
             if (turn.Usage.ReadToolBoundary() is { } usage)
                 _output.Writer.TryWrite(Update([usage]));

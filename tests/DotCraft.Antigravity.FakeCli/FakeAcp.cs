@@ -330,6 +330,12 @@ internal sealed partial class FakeAcp(string[] args, string root, string cwd, Fu
                 return;
             }
 
+            if (text == "discover inventory tool")
+            {
+                await RunDeferredToolsAsync(prompt);
+                return;
+            }
+
             var reportContext = text.Contains("context-metrics", StringComparison.Ordinal);
             if (reportContext)
                 Update(new { sessionUpdate = "usage_update", used = 0, size = 1_048_576 });

@@ -20,6 +20,7 @@ internal sealed class AntigravityRequest
     public string ModelId { get; }
     public ProviderReasoningEffort? Effort { get; }
     public bool AllowHistoryLookup { get; }
+    public string RelayFingerprint { get; }
     public string ResumeFingerprint { get; }
     public JsonArray History { get; }
 
@@ -42,18 +43,24 @@ internal sealed class AntigravityRequest
         ModelId = modelId;
         Effort = ResolveEffort(options) ?? suffixEffort;
 
-        SystemPrompt = string.Join("\n\n", new[] { options?.Instructions }
-            .Concat(Messages.Where(IsInstruction).Select(m => m.Text))
+        var instructions = new[] { options?.Instructions }
+            .Concat(Messages.Where(IsInstruction).Select(m => m.Text)).ToArray();
+        var toolChoice = ToolChoice(options?.ToolMode);
+        var responseFormat = ResponseFormat(options?.ResponseFormat);
+        SystemPrompt = string.Join("\n\n", instructions
             .Append(Tools.Count > 0
                 ? Tools.PromptSection(AllowHistoryLookup)
                 : "Do not invoke any built-in tools; answer directly with text.")
-            .Append(ToolChoice(options?.ToolMode))
-            .Append(ResponseFormat(options?.ResponseFormat))
+            .Append(toolChoice)
+            .Append(responseFormat)
             .Where(t => !string.IsNullOrWhiteSpace(t)));
 
         History = Snapshot(Messages);
-        ResumeFingerprint = new JsonArray(RelayAgentName, SystemPrompt, Tools.Schema, settings.AllowAiCredits, AllowHistoryLookup)
+        RelayFingerprint = new JsonArray(RelayAgentName,
+                string.Join("\n\n", instructions.Where(t => !string.IsNullOrWhiteSpace(t))),
+                toolChoice, responseFormat, settings.AllowAiCredits, AllowHistoryLookup)
             .ToJsonString(AntigravityJson.Compact);
+        ResumeFingerprint = new JsonArray(RelayFingerprint, Tools.Schema).ToJsonString(AntigravityJson.Compact);
     }
 
     public string BuildRelayMarkdown() => $"""
@@ -279,6 +286,7 @@ internal sealed class AntigravityTools
     private readonly Dictionary<string, AIFunctionDeclaration> _byWire = new(StringComparer.Ordinal);
 
     public int Count => _byWire.Count;
+    public bool HasSearch => Contains(AntigravityDeferredTools.SearchName);
 
     public List<Tool> ProtocolTools => _byWire.Select(pair => new Tool
     {
@@ -335,6 +343,12 @@ internal sealed class AntigravityTools
             sb.AppendLine(JsonNode.Parse(function.JsonSchema.GetRawText())!.ToJsonString(AntigravityJson.Compact));
             sb.AppendLine("```");
         }
+        if (HasSearch)
+        {
+            sb.AppendLine();
+            sb.AppendLine($"### `{AntigravityDeferredTools.CallName}`");
+            sb.AppendLine("Search with `SearchTools` first. To invoke a discovered tool, pass its exact name in `name` and its inputs in `arguments`.");
+        }
         if (allowHistoryLookup)
         {
             sb.AppendLine();
@@ -364,6 +378,17 @@ internal sealed class AntigravityTools
             if (!_byWire.TryAdd(wire, function))
                 throw new ArgumentException("Antigravity.ToolCollision: Tool aliases collide.");
         }
+    }
+
+    public AIFunctionDeclaration[]? AdditionsTo(AntigravityTools previous)
+    {
+        foreach (var (wireName, tool) in previous._byWire)
+        {
+            if (!_byWire.TryGetValue(wireName, out var current) || current.Name != tool.Name ||
+                current.Description != tool.Description || !JsonElement.DeepEquals(current.JsonSchema, tool.JsonSchema))
+                return null;
+        }
+        return _byWire.Where(pair => !previous.Contains(pair.Key)).Select(pair => pair.Value).ToArray();
     }
 
     public bool Contains(string wireName) => _byWire.ContainsKey(wireName);
