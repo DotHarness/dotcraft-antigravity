@@ -2,9 +2,9 @@
 
 | Field | Value |
 |---|---|
-| Version | 0.3.5 |
+| Version | 0.4.0 |
 | Status | Living |
-| Date | 2026-12-07 |
+| Date | 2026-12-10 |
 
 ## Ownership
 
