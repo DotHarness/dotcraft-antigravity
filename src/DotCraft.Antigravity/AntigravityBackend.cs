@@ -350,9 +350,16 @@ internal sealed class AntigravityBackend : IAsyncDisposable
         try
         {
             foreach (var (key, run) in _runs.ToArray())
-                if (run.AwaitingTools && run.Identity is { } identity &&
-                    identity.CurrentThreadId == context.ThreadId && identity.TurnId == context.TurnId)
+            {
+                if (run.Identity is not { } identity ||
+                    identity.CurrentThreadId != context.ThreadId || identity.TurnId != context.TurnId)
+                    continue;
+
+                if (run.AwaitingTools)
                     await StopOrRetireAsync(key, run);
+                else if (context.Status == TurnStatus.Completed && identity.RequestKind == ProviderRequestKind.Turn && !run.IsBusy)
+                    await run.WriteCompletedCheckpointAsync(_sessions, BuildSessionKey(key));
+            }
         }
         finally { _gate.Release(); }
     }

@@ -36,7 +36,9 @@ The request timeout bounds ACP setup and the wait for the first model output or 
 
 ## Saved sessions
 
-Idle conversation runs remain live for `idleTimeoutSeconds` (default 900 seconds, up to 6 concurrent idle runs). Idle expiry, overflow or orderly host shutdown can shelve a run at a completed or confirmed interrupted boundary. A prompt still waiting for tools is active, not idle. Shelving stops the worker and MCP endpoint and retains the DotCraft checkpoint for up to seven days (at most 64 shelved sessions per provider), without endpoint tokens. The CLI owns its conversation data in the persistent profile.
+A completed turn with no pending tool calls saves a DotCraft checkpoint without stopping the worker or MCP endpoint. This lets the next matching turn resume even if the host exits without cleanup. Before sending a new prompt on the live session, the plugin removes that checkpoint so it cannot replay an input whose dispatch outcome is unknown.
+
+Idle conversation runs remain live for `idleTimeoutSeconds` (default 900 seconds, up to 6 concurrent idle runs). Idle expiry, overflow or orderly host shutdown can shelve a run at a completed or confirmed interrupted boundary. A prompt still waiting for tools is active, not idle. Shelving stops the worker and MCP endpoint. Checkpoints are eligible for recovery for up to seven days (at most 64 shelved sessions per provider) and do not contain endpoint tokens. The CLI owns its conversation data in the persistent profile.
 
 The next matching turn in the same workspace, provider, thread and context window reopens the saved native ID using `session/resume`. The worker reuses the run directory without copying the native database or replaying covered history. Native resume requires matching instructions, tool declarations, `allowAiCredits` and the full covered history prefix.
 
@@ -67,4 +69,4 @@ The Desktop module adds `composer.before` exclusively for providers with `backen
 
 ## Run lifetime
 
-Cancellation, abandoned streams and account changes release child process trees, loopback MCP listeners, pending tool calls and unsaved private run directories. Startup reaps recorded orphan workers before removing unsaved directories. Startup retires legacy checkpoints after acquiring their run leases. Old quota and status probe directories have no lease or worker record, so startup only removes those with plugin-generated names that are older than 24 hours. Cleanup does not follow links, and no legacy CLI database or credentials migrate. Existing DotCraft thread history can seed a cold run.
+Cancellation, abandoned streams and account changes release child process trees, loopback MCP listeners, pending tool calls and unsaved private run directories. The plugin reaps recorded orphan workers before removing unsaved run directories at startup or reopening a saved run. Startup retires checkpoints in unsupported formats after acquiring their run leases. Old quota and status probe directories have no lease or worker record, so startup only removes those with plugin-generated names that are older than 24 hours. Cleanup does not follow links. The plugin does not migrate CLI databases or credentials from other profiles. Existing DotCraft thread history can seed a cold run.

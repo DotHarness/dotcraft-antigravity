@@ -9,7 +9,7 @@ namespace DotCraft.Antigravity.Tests;
 
 internal sealed class BackendFixture : IAsyncDisposable
 {
-    public string Root { get; } = Path.Combine(Path.GetTempPath(), "dotcraft-agy-test-" + Guid.NewGuid().ToString("N"));
+    public string Root { get; }
     public AntigravityBackend Backend { get; private set; } = null!;
     public IModelProvider Provider { get; private set; } = null!;
     public IChatClient Client { get; private set; } = null!;
@@ -27,8 +27,9 @@ internal sealed class BackendFixture : IAsyncDisposable
         "DotCraft.Antigravity.FakeCli" + (OperatingSystem.IsWindows() ? ".exe" : ""));
 
     public BackendFixture(bool allowAiCredits = false, int idleTimeoutSeconds = 10, int requestTimeoutSeconds = 30,
-        TimeProvider? clock = null, string? profileRoot = null)
+        TimeProvider? clock = null, string? profileRoot = null, string? root = null)
     {
+        Root = root ?? Path.Combine(Path.GetTempPath(), "dotcraft-agy-test-" + Guid.NewGuid().ToString("N"));
         _settings = AntigravitySettings.Read(JsonSerializer.SerializeToElement(new
         {
             executablePath = Executable, idleTimeoutSeconds, allowAiCredits, requestTimeoutSeconds

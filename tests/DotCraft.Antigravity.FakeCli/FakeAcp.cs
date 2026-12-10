@@ -238,6 +238,7 @@ internal sealed partial class FakeAcp(string[] args, string root, string cwd, Fu
                 pid = _pid, args, cwd, home = _home, resume = _resume, conversationId = _conversation,
                 model = _model, effort = _model.StartsWith("claude", StringComparison.Ordinal) ? null : _effort,
                 mcpServerCount = _serverCount,
+                checkpointPresentAtReceipt = File.Exists(Path.Combine(Path.GetDirectoryName(cwd)!, "checkpoint-v3.json")),
                 settings = File.Exists(settingsPath) ? JsonNode.Parse(File.ReadAllText(settingsPath)) : new JsonObject(),
                 agentMarkdown = File.Exists(agentPath) ? File.ReadAllText(agentPath) : null,
                 input = new { message = new { content = text }, blocks },

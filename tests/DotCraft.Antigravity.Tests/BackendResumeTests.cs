@@ -76,6 +76,87 @@ public sealed class BackendResumeTests
     }
 
     [Fact]
+    public async Task CompletedTurnRecoversFromDiskWhileTheOriginalWorkerStillHoldsItsLease()
+    {
+        await using var temp = new PrivateDirectory(Path.GetTempPath(), "dotcraft-agy-recovery-test-");
+        var profile = Path.Combine(temp.Path, "profile");
+        await using var live = new BackendFixture(idleTimeoutSeconds: 120, profileRoot: profile);
+        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        var history = new List<ChatMessage> { new(ChatRole.User, "first question") };
+        ChatResponse first;
+        using (BackendFixture.Conversation(turn: "first"))
+            first = await live.Client.GetResponseAsync(history, cancellationToken: deadline.Token);
+
+        Assert.Equal(ChatFinishReason.Stop, first.FinishReason);
+        var id = Assert.IsType<string>(first.ResponseId);
+        var pid = Assert.Single(live.ChatPids);
+        var work = live.Capture.GetProperty("cwd").GetString()!;
+        var run = Path.GetDirectoryName(work)!;
+        var checkpoint = Path.Combine(run, AntigravitySessions.CheckpointFile);
+
+        await live.Backend.OnTurnEndedAsync(new TurnLifecycleContext("thread", "first") { Status = TurnStatus.Completed });
+
+        Assert.True(File.Exists(checkpoint));
+        Assert.True(BackendFixture.IsAlive(pid));
+        var lease = PrivateDirectory.TryOpenRun(run);
+        lease?.ReleaseRun();
+        Assert.Null(lease);
+
+        var recoveryRoot = Path.Combine(temp.Path, "recovery");
+        await using var recoveredRun = PrivateDirectory.CreateRun(recoveryRoot);
+        var recoveredWork = recoveredRun.EnsureSubdirectory("work");
+        foreach (var file in Directory.EnumerateFiles(work, "*", SearchOption.AllDirectories))
+        {
+            var path = Path.Combine(recoveredWork, Path.GetRelativePath(work, file));
+            Directory.CreateDirectory(Path.GetDirectoryName(path)!);
+            File.Copy(file, path);
+        }
+        File.Copy(checkpoint, Path.Combine(recoveredRun.Path, AntigravitySessions.CheckpointFile));
+        recoveredRun.ReleaseRun();
+        await using var recovery = new BackendFixture(root: recoveryRoot, profileRoot: profile);
+        history.AddRange(first.Messages);
+        history.Add(new(ChatRole.User, "next question"));
+
+        using var nextTurn = BackendFixture.Conversation(turn: "next");
+        var next = await recovery.Client.GetResponseAsync(history, cancellationToken: deadline.Token);
+
+        Assert.Equal(id, next.ResponseId);
+        var session = Assert.Single(recovery.Files("session-*.json"));
+        Assert.Equal(id, session.GetProperty("resume").GetString());
+        Assert.Equal(recoveredWork, session.GetProperty("cwd").GetString());
+        Assert.Equal("next question", Input(recovery.Capture));
+    }
+
+    [Fact]
+    public async Task NextLivePromptReachesTheToolBoundaryWithoutTheOldCheckpoint()
+    {
+        await using var fixture = new BackendFixture(idleTimeoutSeconds: 120);
+        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        var options = BackendSamplingTests.Options();
+        var history = new List<ChatMessage> { new(ChatRole.User, "first question") };
+        ChatResponse first;
+        using (BackendFixture.Conversation(turn: "first"))
+            first = await fixture.Client.GetResponseAsync(history, options, deadline.Token);
+
+        Assert.Equal(ChatFinishReason.Stop, first.FinishReason);
+        var pid = Assert.Single(fixture.ChatPids);
+        var run = Path.GetDirectoryName(fixture.Capture.GetProperty("cwd").GetString())!;
+        var checkpoint = Path.Combine(run, AntigravitySessions.CheckpointFile);
+        await fixture.Backend.OnTurnEndedAsync(new TurnLifecycleContext("thread", "first") { Status = TurnStatus.Completed });
+        Assert.True(File.Exists(checkpoint));
+        history.AddRange(first.Messages);
+        history.Add(new(ChatRole.User, "parallel"));
+
+        using var nextTurn = BackendFixture.Conversation(turn: "next");
+        var boundary = await fixture.Client.GetResponseAsync(history, options, deadline.Token);
+
+        Assert.Equal(ChatFinishReason.ToolCalls, boundary.FinishReason);
+        Assert.Equal(pid, Assert.Single(fixture.ChatPids));
+        var prompt = Assert.Single(fixture.Files($"prompt-{pid}-2.json"));
+        Assert.False(prompt.GetProperty("checkpointPresentAtReceipt").GetBoolean());
+    }
+
+    [Fact]
     public async Task SharedProfileKeepsConversationsInSeparateWorkDirectoriesAndResumesBoth()
     {
         await using var fixture = new BackendFixture();

@@ -197,6 +197,7 @@ internal sealed class AntigravityRun : IAsyncDisposable, IAcpClientHandler
         {
             ThrowIfFailedLocked();
             if (!IsWaiting) return ResumeOutcome.Incompatible;
+            File.Delete(Path.Combine(_directory!.Path, AntigravitySessions.CheckpointFile));
             BeginSampleLocked(request, identity);
             StartPromptLocked(blocks);
         }
@@ -290,6 +291,11 @@ internal sealed class AntigravityRun : IAsyncDisposable, IAcpClientHandler
                 : null;
         }
     }
+
+    public Task WriteCompletedCheckpointAsync(AntigravitySessions sessions, string key) =>
+        GetCheckpoint() is { SubmittedMessageCount: null } checkpoint
+            ? sessions.WriteCheckpointAsync(key, _directory!, checkpoint)
+            : Task.CompletedTask;
 
     public AntigravityCheckpoint? GetInterruptedCheckpoint()
     {

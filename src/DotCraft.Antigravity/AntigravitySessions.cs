@@ -28,13 +28,18 @@ internal sealed class AntigravitySessions(string root, TimeProvider clock)
         return Path.Combine(dataRoot, "workspaces", AntigravityRequest.Hash(OperatingSystem.IsWindows() ? path.ToUpperInvariant() : path));
     }
 
+    public Task WriteCheckpointAsync(string key, PrivateDirectory directory, AntigravityCheckpoint checkpoint)
+    {
+        var saved = new SavedAntigravitySession(key, clock.GetUtcNow(), checkpoint);
+        var json = JsonSerializer.Serialize(saved, AntigravitySessionJson.Default.SavedAntigravitySession);
+        return directory.WriteAtomicAsync(CheckpointFile, json, CancellationToken.None);
+    }
+
     public async Task SaveAsync(string key, PrivateDirectory directory, AntigravityCheckpoint checkpoint)
     {
         try
         {
-            var saved = new SavedAntigravitySession(key, clock.GetUtcNow(), checkpoint);
-            var json = JsonSerializer.Serialize(saved, AntigravitySessionJson.Default.SavedAntigravitySession);
-            await directory.WriteAtomicAsync(CheckpointFile, json, CancellationToken.None);
+            await WriteCheckpointAsync(key, directory, checkpoint);
             directory.ReleaseRun();
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
@@ -61,7 +66,10 @@ internal sealed class AntigravitySessions(string root, TimeProvider clock)
             {
                 File.Delete(Path.Combine(path, CheckpointFile));
                 if (!Expired(saved))
+                {
+                    ReapRecordedProcess(path);
                     return (directory, saved.Checkpoint);
+                }
             }
             catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
             {
@@ -87,12 +95,18 @@ internal sealed class AntigravitySessions(string root, TimeProvider clock)
                 continue;
             }
 
-            if (sweepOrphans && !PrivateDirectory.IsLink(new FileInfo(Path.Combine(path, AntigravityProcess.PidFileName))))
-                AntigravityProcess.TryReapRecordedProcess(path);
+            if (sweepOrphans)
+                ReapRecordedProcess(path);
             try { File.Delete(Path.Combine(path, CheckpointFile)); }
             catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { }
             await directory.DisposeAsync();
         }
+    }
+
+    private static void ReapRecordedProcess(string path)
+    {
+        if (!PrivateDirectory.IsLink(new FileInfo(Path.Combine(path, AntigravityProcess.PidFileName))))
+            AntigravityProcess.TryReapRecordedProcess(path);
     }
 
     private IEnumerable<string> Candidates(bool includeOrphans = false)
