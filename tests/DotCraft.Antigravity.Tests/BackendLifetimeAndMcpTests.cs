@@ -140,6 +140,11 @@ public sealed class BackendLifetimeAndMcpTests
         using var unauthorized = await http.PostAsJsonAsync(server.Address, new { jsonrpc = "2.0", id = 1, method = "tools/list" });
         Assert.Equal(HttpStatusCode.Unauthorized, unauthorized.StatusCode);
 
+        await using var otherRun = new AntigravityMcpServer(new AntigravityTools([]), _ => { }, stopping.Token);
+        http.DefaultRequestHeaders.Add("Authorization", otherRun.AuthorizationHeader);
+        using var wrongBearer = await http.PostAsJsonAsync(server.Address, new { jsonrpc = "2.0", id = 2, method = "tools/list" });
+        Assert.Equal(HttpStatusCode.Unauthorized, wrongBearer.StatusCode);
+
         var authHeader = server.AuthorizationHeader;
         await using var client = await McpClient.CreateAsync(new HttpClientTransport(new()
         {

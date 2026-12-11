@@ -19,7 +19,6 @@ internal sealed class AntigravityRequest
     public string SystemPrompt { get; }
     public string ModelId { get; }
     public ProviderReasoningEffort? Effort { get; }
-    public bool AllowHistoryLookup { get; }
     public string RelayFingerprint { get; }
     public string ResumeFingerprint { get; }
     public JsonArray History { get; }
@@ -33,7 +32,6 @@ internal sealed class AntigravityRequest
         Runtime = runtime;
         Messages = messages.ToArray();
         Tools = new(options?.ToolMode == ChatToolMode.None ? [] : options?.Tools ?? []);
-        AllowHistoryLookup = Tools.Count > 0 && options?.ToolMode is not RequiredChatToolMode { RequiredFunctionName: not null };
 
         var requestedModel = !string.IsNullOrWhiteSpace(options?.ModelId) ? options.ModelId!.Trim() : runtime.Model;
         if (string.IsNullOrWhiteSpace(requestedModel))
@@ -49,7 +47,7 @@ internal sealed class AntigravityRequest
         var responseFormat = ResponseFormat(options?.ResponseFormat);
         SystemPrompt = string.Join("\n\n", instructions
             .Append(Tools.Count > 0
-                ? Tools.PromptSection(AllowHistoryLookup)
+                ? Tools.PromptSection()
                 : "Do not invoke any built-in tools; answer directly with text.")
             .Append(toolChoice)
             .Append(responseFormat)
@@ -58,7 +56,7 @@ internal sealed class AntigravityRequest
         History = Snapshot(Messages);
         RelayFingerprint = new JsonArray(RelayAgentName,
                 string.Join("\n\n", instructions.Where(t => !string.IsNullOrWhiteSpace(t))),
-                toolChoice, responseFormat, settings.AllowAiCredits, AllowHistoryLookup)
+                toolChoice, responseFormat, settings.AllowAiCredits)
             .ToJsonString(AntigravityJson.Compact);
         ResumeFingerprint = new JsonArray(RelayFingerprint, Tools.Schema).ToJsonString(AntigravityJson.Compact);
     }
@@ -81,13 +79,9 @@ internal sealed class AntigravityRequest
         {SystemPrompt}
         """;
 
-    public Task<AIContent[]> BuildColdInputAsync(PrivateDirectory directory, CancellationToken ct) =>
-        BuildConversationInputAsync(Messages, directory, ct, afterStop: false);
+    public AIContent[] BuildColdInput() => BuildConversationInput(Messages, afterStop: false);
 
-    public async Task<AIContent[]?> BuildResumeInputAsync(
-        AntigravityCheckpoint checkpoint,
-        PrivateDirectory directory,
-        CancellationToken ct)
+    public AIContent[]? BuildResumeInput(AntigravityCheckpoint checkpoint)
     {
         if (Hash(ResumeFingerprint) != checkpoint.Fingerprint)
             return null;
@@ -98,17 +92,13 @@ internal sealed class AntigravityRequest
                 || HistoryHash(Snapshot(Messages.Take(submitted))) != checkpoint.HistoryHash)
                 return null;
 
-            return await BuildConversationInputAsync(Messages[submitted..], directory, ct, afterStop: true);
+            return BuildConversationInput(Messages[submitted..], afterStop: true);
         }
 
         return After(checkpoint) is { } added ? BuildIncrementalUserInput(added) : null;
     }
 
-    private async Task<AIContent[]> BuildConversationInputAsync(
-        ChatMessage[] messages,
-        PrivateDirectory directory,
-        CancellationToken ct,
-        bool afterStop)
+    private static AIContent[] BuildConversationInput(ChatMessage[] messages, bool afterStop)
     {
         var conversation = messages.Where(m => !IsInstruction(m)).ToArray();
         var trailingStart = conversation.Length;
@@ -122,8 +112,10 @@ internal sealed class AntigravityRequest
             if (afterStop)
                 prefix.Append("The previous turn was interrupted. Use recorded progress as evidence. Do not rerun its tools.\n\n");
 
-            prefix.Append(await AntigravityHandoff.BuildAsync(conversation[..trailingStart], directory, ct,
-                allowLookup: AllowHistoryLookup, inlineBytes: ResolveHandoffInlineBytes()));
+            var history = conversation.Take(trailingStart).SelectMany(message => Snapshot([message]));
+            prefix.Append("Conversation history (role-tagged JSON):\n[")
+                .AppendJoin(",\n", history.Select(atom => atom!.ToJsonString(AntigravityJson.Compact)))
+                .Append(']');
             prefix.Append(trailingStart == conversation.Length
                 ? "\n\nContinue the conversation from the history above."
                 : "\n\nCurrent user request:\n");
@@ -155,10 +147,6 @@ internal sealed class AntigravityRequest
             prefix.Clear();
         }
     }
-
-    private int ResolveHandoffInlineBytes() => Runtime.ModelMetadata?.ContextWindow is > 0 and var window
-        ? (int)Math.Clamp(window * 2L, AntigravityHandoff.MinInlineBytes, AntigravityHandoff.DefaultInlineBytes)
-        : AntigravityHandoff.DefaultInlineBytes;
 
     public AIContent[]? BuildIncrementalUserInput(ReadOnlySpan<JsonNode?> added)
     {
@@ -311,7 +299,7 @@ internal sealed class AntigravityTools
         _byWire.Select(p => new KeyValuePair<string, JsonNode?>(p.Value.Name, JsonValue.Create(p.Key))))
         .ToJsonString(AntigravityJson.Compact);
 
-    public string PromptSection(bool allowHistoryLookup)
+    public string PromptSection()
     {
         var sb = new StringBuilder();
         sb.AppendLine("# Tool protocol");
@@ -348,12 +336,6 @@ internal sealed class AntigravityTools
             sb.AppendLine();
             sb.AppendLine($"### `{AntigravityDeferredTools.CallName}`");
             sb.AppendLine("Search with `SearchTools` first. To invoke a discovered tool, pass its exact name in `name` and its inputs in `arguments`.");
-        }
-        if (allowHistoryLookup)
-        {
-            sb.AppendLine();
-            sb.AppendLine($"### `{AntigravityHandoff.ToolName}`");
-            sb.AppendLine("Read indexed conversation evidence only when the prompt supplies an entry ID.");
         }
 
         return sb.ToString().TrimEnd();

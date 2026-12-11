@@ -278,7 +278,7 @@ internal sealed class AntigravityBackend : IAsyncDisposable
             var attached = false;
             try
             {
-                if (await request.BuildResumeInputAsync(checkpoint, directory, ct) is { } input)
+                if (request.BuildResumeInput(checkpoint) is { } input)
                 {
                     var resumedRun = new AntigravityRun(
                         _settings,

@@ -28,7 +28,7 @@ public sealed class BackendDeferredToolTests
         var listed = Assert.Single(fixture.Files("tools-*.json")).GetProperty("result").GetProperty("tools")
             .EnumerateArray().Select(tool => tool.GetProperty("name").GetString()).ToArray();
         Assert.Equal(new[] { "SearchTools", "dotcraft_call_discovered_tool" },
-            listed.Where(name => name != AntigravityHandoff.ToolName).Order(StringComparer.Ordinal));
+            listed.Order(StringComparer.Ordinal));
 
         var searchResult = await search.InvokeAsync(new AIFunctionArguments(searchCall.Arguments), deadline.Token);
         history.AddRange(first.Messages);

@@ -81,7 +81,7 @@ internal sealed class AntigravityRun : IAsyncDisposable, IAcpClientHandler
         var directory = _directory!;
         var exe = await _profile.RequireExecutableAsync(ct);
 
-        input ??= await _request.BuildColdInputAsync(directory, ct);
+        input ??= _request.BuildColdInput();
         await _profile.PrepareAsync(ct);
         var work = directory.EnsureSubdirectory("work");
         var relayPath = Path.Combine("work", ".agents", "agents", AntigravityRequest.RelayAgentName, "agent.md");
@@ -89,7 +89,7 @@ internal sealed class AntigravityRun : IAsyncDisposable, IAcpClientHandler
 
         if (_request.Tools.Count > 0)
         {
-            _mcp = new(_request.Tools, OnToolCall, _stopping.Token, _request.AllowHistoryLookup ? directory : null);
+            _mcp = new(_request.Tools, OnToolCall, _stopping.Token);
             await _mcp.StartAsync(ct);
         }
 
@@ -208,7 +208,7 @@ internal sealed class AntigravityRun : IAsyncDisposable, IAcpClientHandler
         }
 
         var next = interrupted is not null
-            ? await request.BuildResumeInputAsync(interrupted, _directory!, ct)
+            ? request.BuildResumeInput(interrupted)
             : added is not null ? request.BuildIncrementalUserInput(added) : null;
         if (next is null) return ResumeOutcome.Incompatible;
 

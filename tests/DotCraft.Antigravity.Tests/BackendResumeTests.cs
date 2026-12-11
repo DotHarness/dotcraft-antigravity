@@ -394,18 +394,18 @@ public sealed class BackendResumeTests
     [InlineData(false, false)]
     [InlineData(true, false)]
     [InlineData(true, true)]
-    public async Task StopRetainsTheConversationAndHandsOffOnlyInterruptedProgress(bool waitingForTools, bool forceStop)
+    public async Task StopRetainsTheConversationAndSendsOnlyInterruptedProgress(bool waitingForTools, bool forceStop)
     {
         await using var fixture = new BackendFixture(idleTimeoutSeconds: 120);
         var options = BackendSamplingTests.Options();
         const string earlierEvidence = "earlier tool evidence";
-        const string interruptedEvidence = "interrupted tool evidence";
+        var interruptedResults = new List<string>();
         var history = new List<ChatMessage>();
         if (waitingForTools)
         {
             history.Add(new(ChatRole.User, "Record earlier context."));
             history.Add(new(ChatRole.Assistant, [new FunctionCallContent("earlier-call", "earlier_tool")]));
-            history.Add(new(ChatRole.Tool, [new FunctionResultContent("earlier-call", new string('a', AntigravityHandoff.DefaultInlineBytes + 4 * 1024) + earlierEvidence)]));
+            history.Add(new(ChatRole.Tool, [new FunctionResultContent("earlier-call", earlierEvidence)]));
         }
         history.Add(new(ChatRole.User, "Complete the first task."));
         string? conversationId;
@@ -425,7 +425,11 @@ public sealed class BackendResumeTests
                 var toolRound = await fixture.Client.GetResponseAsync(history, options);
                 history.AddRange(toolRound.Messages);
                 foreach (var call in toolRound.Messages.SelectMany(m => m.Contents).OfType<FunctionCallContent>())
-                    history.Add(new(ChatRole.Tool, [new FunctionResultContent(call.CallId, new string('b', AntigravityHandoff.DefaultInlineBytes + 4 * 1024) + interruptedEvidence)]));
+                {
+                    var result = new string('b', 270 * 1024) + $"interrupted evidence from {call.Name}";
+                    interruptedResults.Add(result);
+                    history.Add(new(ChatRole.Tool, [new FunctionResultContent(call.CallId, result)]));
+                }
             }
             else
             {
@@ -474,6 +478,7 @@ public sealed class BackendResumeTests
         else
             Assert.Equal(originalPid, Assert.Single(fixture.ChatPids));
         var input = Input(capture);
+        Assert.DoesNotContain("Complete the first task.", input);
         Assert.DoesNotContain(stoppedPrompt, input);
         Assert.Contains("<turn_aborted>", input);
         Assert.Contains("Continue with the remaining task.", input);
@@ -481,9 +486,9 @@ public sealed class BackendResumeTests
         {
             Assert.Equal(2, fixture.Files("call-*.json").Length);
             Assert.Empty(fixture.Files("mcp-results-*.json"));
-            Assert.Matches(@"\b[a-f0-9]{32}\b", input);
             Assert.DoesNotContain(earlierEvidence, input);
-            Assert.DoesNotContain(interruptedEvidence, input);
+            Assert.Equal(2, interruptedResults.Count);
+            Assert.All(interruptedResults, result => Assert.Contains(result, input));
         }
     }
 

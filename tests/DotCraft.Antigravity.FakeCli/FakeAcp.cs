@@ -350,13 +350,6 @@ internal sealed partial class FakeAcp(string[] args, string root, string cwd, Fu
                 var size = image?["data"] is { } data ? Convert.FromBase64String(data.ToString()).Length : -1;
                 message = $"saw-image:{size}";
             }
-            else if (text.StartsWith("read-handoff ", StringComparison.Ordinal))
-            {
-                var result = await _mcp!.CallToolAsync("antigravity_read_handoff",
-                    new Dictionary<string, object?> { ["entryId"] = text["read-handoff ".Length..] },
-                    cancellationToken: prompt.Stop.Token);
-                message = result.Content.OfType<TextContentBlock>().Single().Text;
-            }
             else if (text.Contains("parallel", StringComparison.Ordinal) && !text.Contains("\"Result\"", StringComparison.Ordinal) && _tools.Count >= 2)
             {
                 Text("Checking.");
