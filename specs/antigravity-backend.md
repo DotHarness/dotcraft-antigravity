@@ -8,7 +8,7 @@
 
 ## Ownership
 
-The `antigravity` plugin contributes the `antigravity` model backend through DotCraft's model backend extension point and a Desktop module that surfaces limit and verification notices above the Composer. The official local Antigravity CLI (`agy`) owns model transport, Google/Enterprise authentication and credential storage. DotCraft owns instructions, conversation state, tool declarations, approval and execution.
+The `antigravity` plugin contributes the `antigravity` model backend, including image generation, through DotCraft's model backend extension point and a Desktop module that surfaces limit and verification notices above the Composer. The official local Antigravity CLI (`agy`) owns model transport, Google/Enterprise authentication and credential storage. DotCraft owns instructions, conversation state, tool declarations, approval and execution.
 
 The plugin delegates login, refresh, credential storage and logout to the official CLI. It does not look up, read, link, copy or transport OAuth credential files, access the user's keyring, or call Google endpoints itself. This boundary does not make DotCraft's model-backend use equivalent to an independent Antigravity ACP agent under Google's terms.
 
@@ -48,6 +48,17 @@ Stop sends `session/cancel` for the active ACP prompt. After the prompt acknowle
 A worker failure without a tool policy violation retains the latest valid recovery boundary, when available. The next compatible turn resumes the same native ID. A missing, incompatible or rejected session falls back to a cold run. An input whose dispatch outcome is unknown is not automatically resent. Authentication resets invalidate only that provider's saved sessions.
 
 Thread forks and subagents receive their DotCraft-provided history in independent CLI conversations. Antigravity's interactive `/fork` does not provide a headless interface for branching an identified source at the required boundary. The plugin never resumes a parent conversation on behalf of a child.
+
+## Image generation
+
+The backend declares image generation with at most three reference images, so DotCraft can select an Antigravity provider for `image_gen.imagegen`. Each request runs a one-shot ACP session with the `dotcraft-imagegen` custom agent in a private run directory under the same profile. The agent excludes default CLI components, does not inherit customizations and exposes only the CLI's native `generate_image` tool. The session uses the profile's default chat model to call the tool, and the CLI chooses the image model. No MCP server is registered.
+
+1. `generate_image` has no transparency option, so the plugin ignores a transparent background request.
+2. The plugin decodes reference image data URLs into the run directory and lists their paths in the prompt. Antigravity reads them through `generate_image`.
+3. The plugin allows a `generate_image` permission request only when its image paths are the run's reference files. Current CLI versions run `generate_image` without a permission request, so the plugin also checks each tool update. A call to any other tool, or a `generate_image` call with other image paths, stops the CLI and fails the request without returning an image. When the CLI does not ask first, this check happens after the tool has started, so it cannot prevent the CLI from reading the file.
+4. The result is the newest image file directly inside `brain/<session id>/` in the profile's CLI directory. A turn that ends without a completed `generate_image` call or without that file fails with the agent's reply.
+
+Image requests share admission and the request timeout with sampling. Quota and verification errors are classified as account limits only until `generate_image` starts, because later errors may come from the image model. Sign-in, sign-out and shutdown cancel running image requests. Each request removes its run directory when it ends and never saves a resumable session. The CLI keeps the conversation, including the generated image, in its profile.
 
 ## Account, model discovery and runtime metadata
 

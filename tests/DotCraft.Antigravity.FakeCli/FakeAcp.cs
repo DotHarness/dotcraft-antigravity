@@ -295,6 +295,11 @@ internal sealed partial class FakeAcp(string[] args, string root, string cwd, Fu
                 Fail(prompt, "403 VALIDATION_REQUIRED https://accounts.google.com/verify?session=xyz");
                 return;
             }
+            if (IsImageAgent)
+            {
+                await RunImageAsync(prompt, text);
+                return;
+            }
             var permissionFeedback = text.Contains("disabled by the DotCraft relay", StringComparison.Ordinal);
             if (permissionFeedback && _permissionScenario is { } scenario)
             {

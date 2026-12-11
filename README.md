@@ -16,6 +16,7 @@ Install the official [Antigravity CLI (`agy`)](https://antigravity.google/downlo
 
 1. Install **Antigravity** from DotCraft's plugin marketplace and enable it.
 2. In provider settings, add an **Antigravity** provider, verify or sign in with your local `agy` CLI account, and select a model.
+3. To create images with Antigravity, choose it as the provider under **Settings › Image generation**.
 
 ## Build
 

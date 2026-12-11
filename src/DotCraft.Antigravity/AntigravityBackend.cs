@@ -26,6 +26,7 @@ internal sealed class AntigravityBackend : IAsyncDisposable
     private readonly EventHandler _processExitHandler;
     private readonly SemaphoreSlim _gate = new(1, 1);
     private readonly Dictionary<string, AntigravityRun> _runs = new(StringComparer.Ordinal);
+    private readonly HashSet<CancellationTokenSource> _images = [];
     private readonly AntigravitySessions _sessions;
     private DateTimeOffset _nextSessionSweep;
     private int _disposed;
@@ -43,7 +44,9 @@ internal sealed class AntigravityBackend : IAsyncDisposable
         new ModelProviderCapabilities
         {
             CachedInputUsageReporting = true,
-            ExtendedThinking = true
+            ExtendedThinking = true,
+            ImageGeneration = true,
+            MaxImageGenerationReferences = AntigravityImageRun.MaxReferences
         });
 
     public AntigravityBackend(
@@ -93,6 +96,11 @@ internal sealed class AntigravityBackend : IAsyncDisposable
             }
         }
 
+        await RequireSignedInAsync(account, ct);
+    }
+
+    private async Task RequireSignedInAsync(AntigravityAccount account, CancellationToken ct)
+    {
         var status = await account.GetStatusUnderGateAsync(ct);
         if (!status.IsAuthenticated)
         {
@@ -254,6 +262,43 @@ internal sealed class AntigravityBackend : IAsyncDisposable
             {
                 _gate.Release();
             }
+        }
+    }
+
+    private async Task<ProviderImageResult> GenerateImageAsync(
+        AntigravityAccount account,
+        ProviderImageRequest request,
+        CancellationToken ct)
+    {
+        using var stop = CancellationTokenSource.CreateLinkedTokenSource(ct, Stopping);
+        lock (_images) _images.Add(stop);
+        try
+        {
+            await _profile.AccountGate.WaitAsync(stop.Token);
+            try
+            {
+                await account.SyncAccountEpochUnderGateAsync();
+                _limits.ThrowIfBlocked();
+                await RequireSignedInAsync(account, stop.Token);
+            }
+            finally { _profile.AccountGate.Release(); }
+
+            var image = await new AntigravityImageRun(_settings, _root, _profile, _limits, _clock).RunAsync(request, stop.Token);
+            _limits.ClearOnSuccess();
+            return new ProviderImageResult(image);
+        }
+        catch (OperationCanceledException) when (!ct.IsCancellationRequested)
+        {
+            throw new ProviderImageException("Antigravity stopped the image request because the account or host changed.", null);
+        }
+        catch (Exception ex) when (ex is not (OperationCanceledException or ProviderImageException))
+        {
+            InvalidateAuthenticationIfNeeded(ex);
+            throw new ProviderImageException(ex.Message, null);
+        }
+        finally
+        {
+            lock (_images) _images.Remove(stop);
         }
     }
 
@@ -452,6 +497,14 @@ internal sealed class AntigravityBackend : IAsyncDisposable
 
     private async Task StopRunsAsync(bool preserveSessions)
     {
+        CancellationTokenSource[] images;
+        lock (_images) images = [.. _images];
+        foreach (var image in images)
+        {
+            try { await image.CancelAsync(); }
+            catch (ObjectDisposedException) { }
+        }
+
         await _gate.WaitAsync(CancellationToken.None);
         try
         {
@@ -484,7 +537,8 @@ internal sealed class AntigravityBackend : IAsyncDisposable
     }
 
     private sealed class Provider(AntigravityBackend backend, CancellationToken stopping)
-        : IModelProvider, IProviderModelRuntimeResolver, IModelCatalogProvider, IProviderAuthenticator, IProviderUsageReader
+        : IModelProvider, IProviderModelRuntimeResolver, IModelCatalogProvider, IProviderAuthenticator, IProviderUsageReader,
+            IProviderImageGeneration
     {
         private readonly AntigravityAccount _account = new(
             backend._profile,
@@ -528,6 +582,15 @@ internal sealed class AntigravityBackend : IAsyncDisposable
         public Task<ModelCatalogResult> FetchModelsAsync(EffectiveModelRuntime runtime, CancellationToken ct) =>
             _account.FetchModelsAsync(runtime, ct);
         public Task<ProviderUsageSnapshot?> ReadAsync(CancellationToken ct) => _account.ReadUsageAsync(ct);
+
+        public async Task<ProviderImageResult> GenerateImageAsync(
+            EffectiveModelRuntime runtime,
+            ProviderImageRequest request,
+            CancellationToken ct)
+        {
+            using var linked = CancellationTokenSource.CreateLinkedTokenSource(ct, stopping);
+            return await backend.GenerateImageAsync(_account, request, linked.Token);
+        }
     }
 
     private sealed class Client(
