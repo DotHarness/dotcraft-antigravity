@@ -9,11 +9,12 @@ internal sealed record AntigravityCheckpoint(
     string Fingerprint,
     int HistoryCount,
     string HistoryHash,
-    int? SubmittedMessageCount = null)
+    int? SubmittedMessageCount = null,
+    string[]? DiscoveredTools = null)
 {
     public static AntigravityCheckpoint Capture(
-        string conversationId, string fingerprint, JsonArray history, int? submittedMessageCount = null) =>
-        new(conversationId, AntigravityRequest.Hash(fingerprint), history.Count, AntigravityRequest.HistoryHash(history), submittedMessageCount);
+        string conversationId, string fingerprint, JsonArray history, string[]? discoveredTools, int? submittedMessageCount = null) =>
+        new(conversationId, fingerprint, history.Count, AntigravityRequest.HistoryHash(history), submittedMessageCount, discoveredTools);
 }
 
 internal sealed class AntigravitySessions(string root, TimeProvider clock)

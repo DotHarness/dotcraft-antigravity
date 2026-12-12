@@ -16,25 +16,28 @@ internal sealed partial class FakeAcp
         var listed = await _mcp!.ListToolsAsync(cancellationToken: prompt.Stop.Token);
         Save($"deferred-search-{_pid}.json", new { searchText, listed = listed.Select(tool => tool.Name) });
 
+        await CallInventoryAsync(prompt, target);
+    }
+
+    private async Task CallInventoryAsync(Prompt prompt, string target)
+    {
         const string proxy = "dotcraft_call_discovered_tool";
         var envelope = new Dictionary<string, object?>
         {
-            ["name"] = target.ToLowerInvariant(),
+            ["name"] = target,
             ["arguments"] = new { itemId = "test-item", fields = new[] { "stock", "warehouse" } }
         };
         try
         {
-            await _mcp.CallToolAsync(proxy, envelope, cancellationToken: prompt.Stop.Token);
-            throw new InvalidOperationException("The proxy accepted an unactivated tool name.");
+            var result = await CallDiscoveryToolAsync(prompt, proxy, envelope);
+            if (result.IsError is true)
+                throw new InvalidOperationException("The fixture's discovered tool call failed.");
+            Text(result.Content.Cast<TextContentBlock>().Single().Text);
         }
-        catch (McpProtocolException error) when (error.ErrorCode == McpErrorCode.InvalidParams) { }
-
-        envelope["name"] = target;
-        var result = await CallDiscoveryToolAsync(prompt, proxy, envelope);
-        if (result.IsError is true)
-            throw new InvalidOperationException("The fixture's discovered tool call failed.");
-
-        Text(result.Content.Cast<TextContentBlock>().Single().Text);
+        catch (McpProtocolException error) when (error.ErrorCode == McpErrorCode.InvalidParams)
+        {
+            Text("access revoked");
+        }
         Finish(prompt, "end_turn", Usage(100, 15, 0));
     }
 

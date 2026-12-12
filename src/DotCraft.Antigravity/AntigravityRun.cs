@@ -23,6 +23,7 @@ internal sealed class AntigravityRun : IAsyncDisposable, IAcpClientHandler
     private readonly TimeProvider _clock;
     private readonly CancellationTokenSource _stopping;
     private readonly string _sessionFingerprint;
+    private readonly AntigravityTools _declaredTools;
     private readonly object _state = new();
 
     private PrivateDirectory? _directory;
@@ -58,17 +59,18 @@ internal sealed class AntigravityRun : IAsyncDisposable, IAcpClientHandler
     public ProviderConversationIdentity? Identity => _identity;
 
     public AntigravityRun(
-        AntigravitySettings settings, string root, AntigravityLimits limits, AntigravityRequest request,
+        AntigravitySettings settings, string root, AntigravityLimits limits, AntigravityRequest request, AntigravityTools declaredTools,
         CancellationToken stopping, ProviderConversationIdentity? identity, TimeProvider clock, AntigravityProfile profile,
-        PrivateDirectory? existingDirectory = null, string? resumeConversationId = null, TimeSpan? toolBatchWindow = null)
+        PrivateDirectory? existingDirectory = null, AntigravityCheckpoint? checkpoint = null, TimeSpan? toolBatchWindow = null)
     {
         _settings = settings;
         _limits = limits;
         _request = request;
-        _sessionFingerprint = request.ResumeFingerprint;
+        _declaredTools = declaredTools;
+        _sessionFingerprint = checkpoint?.Fingerprint ?? request.FingerprintFor(declaredTools);
         _identity = identity;
         _clock = clock;
-        _resumeId = resumeConversationId;
+        _resumeId = checkpoint?.ConversationId;
         _stopping = CancellationTokenSource.CreateLinkedTokenSource(stopping);
         _directory = existingDirectory ?? PrivateDirectory.CreateRun(root);
         _profile = profile;
@@ -85,11 +87,12 @@ internal sealed class AntigravityRun : IAsyncDisposable, IAcpClientHandler
         await _profile.PrepareAsync(ct);
         var work = directory.EnsureSubdirectory("work");
         var relayPath = Path.Combine("work", ".agents", "agents", AntigravityRequest.RelayAgentName, "agent.md");
-        await directory.WriteAsync(relayPath, _request.BuildRelayMarkdown(), ct);
+        await directory.WriteAsync(relayPath, _request.BuildRelayMarkdown(_declaredTools), ct);
 
-        if (_request.Tools.Count > 0)
+        if (_declaredTools.Count > 0)
         {
-            _mcp = new(_request.Tools, OnToolCall, _stopping.Token);
+            _mcp = new(_declaredTools, OnToolCall, _stopping.Token);
+            _mcp.SetActiveTools(_request.Tools);
             await _mcp.StartAsync(ct);
         }
 
@@ -139,8 +142,7 @@ internal sealed class AntigravityRun : IAsyncDisposable, IAcpClientHandler
                 return ResumeOutcome.Incompatible;
             pending = AwaitingTools ? _turn : null;
             previous = _request;
-            if (pending is null ? _sessionFingerprint != request.ResumeFingerprint :
-                previous.RelayFingerprint != request.RelayFingerprint)
+            if (previous.RelayFingerprint != request.RelayFingerprint)
                 return ResumeOutcome.Incompatible;
             interrupted = _interrupted;
             added = _expected is null ? null : request.After(_expected);
@@ -169,14 +171,13 @@ internal sealed class AntigravityRun : IAsyncDisposable, IAcpClientHandler
                 return ResumeOutcome.Incompatible;
 
             FunctionResultContent? completedSearch = null;
-            AIFunctionDeclaration[]? discoveries = null;
-            if (previous.ResumeFingerprint != request.ResumeFingerprint)
+            var discoveries = request.Tools.AdditionsTo(previous.Tools);
+            if (discoveries is null) return ResumeOutcome.Incompatible;
+            if (discoveries.Length > 0)
             {
                 completedSearch = results.FirstOrDefault(result => result.Exception is null && calls.Any(call =>
                     call.CallId == result.CallId && call.Name == AntigravityDeferredTools.SearchName));
-                discoveries = completedSearch is null ? null : request.Tools.AdditionsTo(previous.Tools);
-                if (discoveries is not { Length: > 0 })
-                    return ResumeOutcome.Incompatible;
+                if (completedSearch is null) return ResumeOutcome.Incompatible;
             }
 
             Task<PromptResponse>? superseded = null;
@@ -184,7 +185,6 @@ internal sealed class AntigravityRun : IAsyncDisposable, IAcpClientHandler
             {
                 ThrowIfFailedLocked();
                 if (!IsWaiting || _turn != pending) return ResumeOutcome.Incompatible;
-                if (discoveries is not null) _mcp!.Activate(discoveries);
                 BeginSampleLocked(request, identity);
                 StartWatchdogLocked();
                 if (guidance is not null)
@@ -207,6 +207,10 @@ internal sealed class AntigravityRun : IAsyncDisposable, IAcpClientHandler
             return ResumeOutcome.Resumed;
         }
 
+        var active = request.Tools.AdditionsTo(_declaredTools);
+        if (active is null || active.Any(tool => _mcp?.DiscoveredTools.Contains(tool.Name) != true))
+            return ResumeOutcome.Incompatible;
+
         var next = interrupted is not null
             ? request.BuildResumeInput(interrupted)
             : added is not null ? request.BuildIncrementalUserInput(added) : null;
@@ -219,7 +223,6 @@ internal sealed class AntigravityRun : IAsyncDisposable, IAcpClientHandler
             ThrowIfFailedLocked();
             if (!IsWaiting) return ResumeOutcome.Incompatible;
             File.Delete(Path.Combine(_directory!.Path, AntigravitySessions.CheckpointFile));
-            _mcp?.ResetDiscoveredTools();
             BeginSampleLocked(request, identity);
             StartPromptLocked(blocks);
         }
@@ -309,7 +312,7 @@ internal sealed class AntigravityRun : IAsyncDisposable, IAcpClientHandler
             if (_turn is not null) return null;
             if (_interrupted is not null) return _interrupted;
             return _expected is { } history && _session?.Id is { Length: > 0 } id
-                ? AntigravityCheckpoint.Capture(id, _sessionFingerprint, history)
+                ? AntigravityCheckpoint.Capture(id, _sessionFingerprint, history, _mcp?.DiscoveredTools)
                 : null;
         }
     }
@@ -344,7 +347,7 @@ internal sealed class AntigravityRun : IAsyncDisposable, IAcpClientHandler
 
     private AntigravityCheckpoint? CaptureInterruptedLocked(PromptTurn turn) =>
         turn.Accepted && _session?.Id is { Length: > 0 } id
-            ? AntigravityCheckpoint.Capture(id, _sessionFingerprint, turn.Submitted.History,
+            ? AntigravityCheckpoint.Capture(id, _sessionFingerprint, turn.Submitted.History, _mcp?.DiscoveredTools,
                 submittedMessageCount: turn.Submitted.Messages.Length)
             : null;
 
@@ -358,6 +361,7 @@ internal sealed class AntigravityRun : IAsyncDisposable, IAcpClientHandler
     private void BeginSampleLocked(AntigravityRequest request, ProviderConversationIdentity? identity)
     {
         Volatile.Write(ref _busy, 1);
+        _mcp?.SetActiveTools(request.Tools);
         _request = request;
         _identity = identity;
         _expected = null;

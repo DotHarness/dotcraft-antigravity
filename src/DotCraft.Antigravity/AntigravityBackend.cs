@@ -323,19 +323,22 @@ internal sealed class AntigravityBackend : IAsyncDisposable
             var attached = false;
             try
             {
-                if (request.BuildResumeInput(checkpoint) is { } input)
+                var declared = request.Tools.Without(checkpoint.DiscoveredTools);
+                if (request.FingerprintFor(declared) == checkpoint.Fingerprint &&
+                    request.BuildResumeInput(checkpoint) is { } input)
                 {
                     var resumedRun = new AntigravityRun(
                         _settings,
                         _root,
                         _limits,
                         request,
+                        declared,
                         Stopping,
                         identity,
                         _clock,
                         _profile,
                         existingDirectory: directory,
-                        resumeConversationId: checkpoint.ConversationId,
+                        checkpoint: checkpoint,
                         toolBatchWindow: _toolBatchWindow);
 
                     attached = true;
@@ -355,6 +358,7 @@ internal sealed class AntigravityBackend : IAsyncDisposable
             _root,
             _limits,
             request,
+            request.Tools,
             Stopping,
             identity,
             _clock,

@@ -23,7 +23,7 @@ internal sealed class AntigravityMcpServer(
     CancellationToken stopping) : IAsyncDisposable
 {
     private readonly ConcurrentDictionary<string, TaskCompletionSource<CallToolResult>> _pending = new(StringComparer.Ordinal);
-    private readonly ConcurrentDictionary<string, byte> _discovered = new(StringComparer.Ordinal);
+    private volatile string[] _discovered = [];
     private WebApplication? _app;
 
     public string Address { get; private set; } = string.Empty;
@@ -50,7 +50,7 @@ internal sealed class AntigravityMcpServer(
             server.Listen(IPAddress.Loopback, 0);
             server.Limits.MaxRequestBodySize = 16 * 1024 * 1024;
         });
-        builder.Services.AddMcpServer(options => options.ServerInfo = new() { Name = AntigravityTools.ServerName, Version = "0.7.0" })
+        builder.Services.AddMcpServer(options => options.ServerInfo = new() { Name = AntigravityTools.ServerName, Version = "0.7.1" })
             .WithHttpTransport(options => options.SessionMode = HttpServerSessionMode.Stateless)
             .WithListToolsHandler((_, _) => ValueTask.FromResult(new ListToolsResult { Tools = declaredTools }))
             .WithCallToolHandler(CallAsync);
@@ -75,13 +75,10 @@ internal sealed class AntigravityMcpServer(
     public bool IsDeclaredTool(string name) =>
         tools.Contains(name) || tools.HasSearch && name == AntigravityDeferredTools.CallName;
 
-    public void Activate(IReadOnlyList<AIFunctionDeclaration> discovered)
-    {
-        foreach (var tool in discovered)
-            _discovered.TryAdd(tool.Name, 0);
-    }
+    public string[] DiscoveredTools => _discovered;
 
-    public void ResetDiscoveredTools() => _discovered.Clear();
+    public void SetActiveTools(AntigravityTools active) =>
+        _discovered = active.Except(tools).Select(tool => tool.Name).ToArray();
 
     public void Complete(string callId, object? result, bool isError = false, IReadOnlyList<AIFunctionDeclaration>? discoveries = null)
     {
@@ -104,9 +101,9 @@ internal sealed class AntigravityMcpServer(
         {
             if (request.Arguments is not { } envelope ||
                 !envelope.TryGetValue("name", out var target) || target.ValueKind != JsonValueKind.String ||
-                target.GetString() is not { } discovered || !_discovered.ContainsKey(discovered) ||
+                target.GetString() is not { } discovered || !_discovered.Contains(discovered) ||
                 !envelope.TryGetValue("arguments", out var inputs) || inputs.ValueKind != JsonValueKind.Object)
-                throw new McpProtocolException("Pass the name and arguments of a tool found by SearchTools in this turn.", McpErrorCode.InvalidParams);
+                throw new McpProtocolException("Pass the name and arguments of an active tool found by SearchTools.", McpErrorCode.InvalidParams);
 
             name = discovered;
             foreach (var input in inputs.EnumerateObject())

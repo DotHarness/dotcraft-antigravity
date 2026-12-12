@@ -13,14 +13,16 @@ internal sealed class AntigravityRequest
 {
     public const string RelayAgentName = "dotcraft-relay";
 
+    private readonly string _instructions;
+    private readonly string? _toolChoice;
+    private readonly string? _responseFormat;
+
     public EffectiveModelRuntime Runtime { get; }
     public ChatMessage[] Messages { get; }
     public AntigravityTools Tools { get; }
-    public string SystemPrompt { get; }
     public string ModelId { get; }
     public ProviderReasoningEffort? Effort { get; }
     public string RelayFingerprint { get; }
-    public string ResumeFingerprint { get; }
     public JsonArray History { get; }
 
     public AntigravityRequest(
@@ -30,7 +32,8 @@ internal sealed class AntigravityRequest
         AntigravitySettings settings)
     {
         Runtime = runtime;
-        Messages = messages.ToArray();
+        var input = messages.ToArray();
+        Messages = input.Where(m => !IsInstruction(m)).ToArray();
         Tools = new(options?.ToolMode == ChatToolMode.None ? [] : options?.Tools ?? []);
 
         var requestedModel = !string.IsNullOrWhiteSpace(options?.ModelId) ? options.ModelId!.Trim() : runtime.Model;
@@ -41,34 +44,39 @@ internal sealed class AntigravityRequest
         ModelId = modelId;
         Effort = ResolveEffort(options) ?? suffixEffort;
 
-        var instructions = new[] { options?.Instructions }
-            .Concat(Messages.Where(IsInstruction).Select(m => m.Text)).ToArray();
-        var toolChoice = ToolChoice(options?.ToolMode);
-        var responseFormat = ResponseFormat(options?.ResponseFormat);
-        SystemPrompt = string.Join("\n\n", instructions
-            .Append(Tools.Count > 0
-                ? Tools.PromptSection()
-                : "Do not invoke any built-in tools; answer directly with text.")
-            .Append(toolChoice)
-            .Append(responseFormat)
+        _instructions = string.Join("\n\n", new[] { options?.Instructions }
+            .Concat(input.Where(IsInstruction).Select(m => m.Text))
             .Where(t => !string.IsNullOrWhiteSpace(t)));
+        _toolChoice = ToolChoice(options?.ToolMode);
+        _responseFormat = ResponseFormat(options?.ResponseFormat);
 
         History = Snapshot(Messages);
-        RelayFingerprint = new JsonArray(RelayAgentName,
-                string.Join("\n\n", instructions.Where(t => !string.IsNullOrWhiteSpace(t))),
-                toolChoice, responseFormat, settings.AllowAiCredits)
+        RelayFingerprint = new JsonArray(RelayAgentName, _instructions, _toolChoice, _responseFormat, settings.AllowAiCredits)
             .ToJsonString(AntigravityJson.Compact);
-        ResumeFingerprint = new JsonArray(RelayFingerprint, Tools.Schema).ToJsonString(AntigravityJson.Compact);
     }
 
-    public string BuildRelayMarkdown() => $"""
+    public string FingerprintFor(AntigravityTools declared) =>
+        Hash(new JsonArray(RelayFingerprint, Canonicalize(declared.Schema)).ToJsonString(AntigravityJson.Compact));
+
+    public string BuildRelayMarkdown(AntigravityTools declared)
+    {
+        var systemPrompt = string.Join("\n\n", new[]
+        {
+            _instructions,
+            declared.Count > 0
+                ? declared.PromptSection()
+                : "Do not invoke any built-in tools; answer directly with text.",
+            _toolChoice,
+            _responseFormat
+        }.Where(t => !string.IsNullOrWhiteSpace(t)));
+        return $"""
         ---
         name: {RelayAgentName}
         description: DotCraft model relay
         mainAgent: true
         subagent: false
         excludeDefaultComponents: true
-        inheritCustomizations: {(Tools.Count > 0 ? "true" : "false")}
+        inheritCustomizations: {(declared.Count > 0 ? "true" : "false")}
         tools: []
         ---
 
@@ -76,16 +84,14 @@ internal sealed class AntigravityRequest
 
         The private working directory is not the user's repository.
 
-        {SystemPrompt}
+        {systemPrompt}
         """;
+    }
 
     public AIContent[] BuildColdInput() => BuildConversationInput(Messages, afterStop: false);
 
     public AIContent[]? BuildResumeInput(AntigravityCheckpoint checkpoint)
     {
-        if (Hash(ResumeFingerprint) != checkpoint.Fingerprint)
-            return null;
-
         if (checkpoint.SubmittedMessageCount is int submitted)
         {
             if (submitted <= 0 || submitted >= Messages.Length
@@ -98,9 +104,8 @@ internal sealed class AntigravityRequest
         return After(checkpoint) is { } added ? BuildIncrementalUserInput(added) : null;
     }
 
-    private static AIContent[] BuildConversationInput(ChatMessage[] messages, bool afterStop)
+    private static AIContent[] BuildConversationInput(ChatMessage[] conversation, bool afterStop)
     {
-        var conversation = messages.Where(m => !IsInstruction(m)).ToArray();
         var trailingStart = conversation.Length;
         while (trailingStart > 0 && conversation[trailingStart - 1].Role == ChatRole.User)
             trailingStart--;
@@ -112,13 +117,9 @@ internal sealed class AntigravityRequest
             if (afterStop)
                 prefix.Append("The previous turn was interrupted. Use recorded progress as evidence. Do not rerun its tools.\n\n");
 
-            var history = conversation.Take(trailingStart).SelectMany(message => Snapshot([message]));
-            prefix.Append("Conversation history (role-tagged JSON):\n[")
-                .AppendJoin(",\n", history.Select(atom => atom!.ToJsonString(AntigravityJson.Compact)))
-                .Append(']');
             prefix.Append(trailingStart == conversation.Length
-                ? "\n\nContinue the conversation from the history above."
-                : "\n\nCurrent user request:\n");
+                ? "Continue from the latest recorded progress."
+                : "Current user request:\n");
         }
 
         for (var i = trailingStart; i < conversation.Length; i++)
@@ -137,6 +138,9 @@ internal sealed class AntigravityRequest
             }
         }
 
+        if (trailingStart > 0)
+            AppendHistory(prefix, conversation.Take(trailingStart).SelectMany(message => Snapshot([message])));
+
         FlushText();
         return parts.Count == 0 ? [new TextContent("Continue.")] : [.. parts];
 
@@ -146,6 +150,17 @@ internal sealed class AntigravityRequest
             parts.Add(new TextContent(prefix.ToString()));
             prefix.Clear();
         }
+    }
+
+    private static void AppendHistory(StringBuilder output, IEnumerable<JsonNode?> history)
+    {
+        output.Append("\n\nConversation history for reference only. Dialogue first, then tool evidence. ")
+            .Append("Higher sequence numbers are more recent. Follow the current request above.\n");
+        var entries = history.Select((atom, index) => (Atom: atom!, Sequence: index + 1))
+            .OrderByDescending(entry => entry.Atom["content"]?["text"] is not null)
+            .ThenByDescending(entry => entry.Sequence);
+        foreach (var (atom, sequence) in entries)
+            output.Append('\n').Append(sequence).Append(' ').Append(atom.ToJsonString(AntigravityJson.Compact));
     }
 
     public AIContent[]? BuildIncrementalUserInput(ReadOnlySpan<JsonNode?> added)
@@ -166,8 +181,9 @@ internal sealed class AntigravityRequest
     public JsonNode?[]? After(JsonArray expected)
     {
         if (History.Count <= expected.Count) return null;
-        var prefix = new JsonArray(History.Take(expected.Count).Select(n => n?.DeepClone()).ToArray());
-        return JsonNode.DeepEquals(expected, prefix) ? History.Skip(expected.Count).ToArray() : null;
+        for (var i = 0; i < expected.Count; i++)
+            if (!JsonNode.DeepEquals(expected[i], History[i])) return null;
+        return History.Skip(expected.Count).ToArray();
     }
 
     private JsonNode?[]? After(AntigravityCheckpoint checkpoint)
@@ -283,7 +299,7 @@ internal sealed class AntigravityTools
         InputSchema = pair.Value.JsonSchema
     }).ToList();
 
-    public JsonArray Schema => new(_byWire.Select(pair =>
+    public JsonArray Schema => new(_byWire.OrderBy(pair => pair.Key, StringComparer.Ordinal).Select(pair =>
     {
         var schema = new JsonObject
         {
@@ -370,8 +386,16 @@ internal sealed class AntigravityTools
                 current.Description != tool.Description || !JsonElement.DeepEquals(current.JsonSchema, tool.JsonSchema))
                 return null;
         }
-        return _byWire.Where(pair => !previous.Contains(pair.Key)).Select(pair => pair.Value).ToArray();
+        return Except(previous).ToArray();
     }
+
+    public AntigravityTools Without(string[]? discovered) =>
+        discovered is { Length: > 0 }
+            ? new(_byWire.Values.Where(tool => !discovered.Contains(tool.Name)))
+            : this;
+
+    public IEnumerable<AIFunctionDeclaration> Except(AntigravityTools declared) =>
+        _byWire.Where(pair => !declared.Contains(pair.Key)).Select(pair => pair.Value);
 
     public bool Contains(string wireName) => _byWire.ContainsKey(wireName);
 

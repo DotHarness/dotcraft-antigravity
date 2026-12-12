@@ -4,6 +4,7 @@
     <Nullable>enable</Nullable>
     <ImplicitUsings>enable</ImplicitUsings>
     <AssemblyName>DotHarness.Antigravity.Plugin</AssemblyName>
+    <PathMap Condition="'$(Configuration)' == 'Release'">$(MSBuildProjectDirectory)=/_</PathMap>
   </PropertyGroup>
   <ItemGroup>
     <PackageReference Include="DotCraft.Harness" Version="0.18.3" PrivateAssets="all" ExcludeAssets="runtime" />

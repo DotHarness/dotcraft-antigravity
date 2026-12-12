@@ -340,6 +340,11 @@ internal sealed partial class FakeAcp(string[] args, string root, string cwd, Fu
                 await RunDeferredToolsAsync(prompt);
                 return;
             }
+            if (text == "check inventory again")
+            {
+                await CallInventoryAsync(prompt, "Inventory.Read-Item");
+                return;
+            }
 
             var reportContext = text.Contains("context-metrics", StringComparison.Ordinal);
             if (reportContext)

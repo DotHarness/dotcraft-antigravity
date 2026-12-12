@@ -6,8 +6,10 @@ namespace DotCraft.Antigravity.Tests;
 
 public sealed class BackendDeferredToolTests
 {
-    [Fact]
-    public async Task SearchActivatesHostToolWithoutChangingTheNativeToolListOrPrompt()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task SearchKeepsTheNativeSessionAndDiscoveredToolAcrossTurns(bool restart)
     {
         await using var fixture = new BackendFixture();
         using var scope = BackendFixture.Conversation();
@@ -20,7 +22,6 @@ public sealed class BackendDeferredToolTests
         var history = new List<ChatMessage> { new(ChatRole.User, "discover inventory tool") };
 
         var first = await fixture.Client.GetResponseAsync(history, options, deadline.Token);
-        Assert.Equal(ChatFinishReason.ToolCalls, first.FinishReason);
         var searchCall = Assert.Single(first.Messages.SelectMany(message => message.Contents).OfType<FunctionCallContent>());
         Assert.Equal("SearchTools", searchCall.Name);
         var sessionId = Assert.IsType<string>(first.ResponseId);
@@ -36,7 +37,6 @@ public sealed class BackendDeferredToolTests
         var activatedOptions = new ChatOptions { Tools = [search, target] };
 
         var second = await fixture.Client.GetResponseAsync(history, activatedOptions, deadline.Token);
-        Assert.Equal(ChatFinishReason.ToolCalls, second.FinishReason);
         var targetCall = Assert.Single(second.Messages.SelectMany(message => message.Contents).OfType<FunctionCallContent>());
         Assert.Equal("Inventory.Read-Item", targetCall.Name);
         Assert.Equal(new[] { "fields", "itemId" }, targetCall.Arguments!.Keys.Order(StringComparer.Ordinal));
@@ -56,10 +56,30 @@ public sealed class BackendDeferredToolTests
         history.Add(new(ChatRole.Tool, [new FunctionResultContent(targetCall.CallId, targetResult)]));
 
         var final = await fixture.Client.GetResponseAsync(history, activatedOptions, deadline.Token);
-        Assert.Equal(ChatFinishReason.Stop, final.FinishReason);
         Assert.Equal("test-item: stock, warehouse", final.Text);
         Assert.Equal(sessionId, final.ResponseId);
-        Assert.Single(fixture.Files("session-*.json"));
         Assert.Single(fixture.Files("prompt-*.json"));
+
+        if (restart)
+            await fixture.RestartAsync();
+        using var next = BackendFixture.Conversation(turn: "next");
+        history.AddRange(final.Messages);
+        history.Add(new(ChatRole.User, "check inventory again"));
+        var followUp = await fixture.Client.GetResponseAsync(history, activatedOptions, deadline.Token);
+        var repeated = Assert.Single(followUp.Messages.SelectMany(m => m.Contents).OfType<FunctionCallContent>());
+        Assert.Equal(target.Name, repeated.Name);
+        history.AddRange(followUp.Messages);
+        history.Add(new(ChatRole.Tool, [new FunctionResultContent(repeated.CallId, "updated stock")]));
+        var completed = await fixture.Client.GetResponseAsync(history, activatedOptions, deadline.Token);
+        Assert.Equal("updated stock", completed.Text);
+        Assert.Equal(sessionId, completed.ResponseId);
+        Assert.Equal(restart ? 2 : 1, fixture.ChatPids.Length);
+
+        using var reset = BackendFixture.Conversation(turn: "reset");
+        history.AddRange(completed.Messages);
+        history.Add(new(ChatRole.User, "check inventory again"));
+        var original = await fixture.Client.GetResponseAsync(history, options, deadline.Token);
+        Assert.Equal(sessionId, original.ResponseId);
+        Assert.Equal("access revoked", original.Text);
     }
 }

@@ -488,7 +488,7 @@ public sealed class BackendResumeTests
             Assert.Empty(fixture.Files("mcp-results-*.json"));
             Assert.DoesNotContain(earlierEvidence, input);
             Assert.Equal(2, interruptedResults.Count);
-            Assert.All(interruptedResults, result => Assert.Contains(result, input));
+            Assert.All(interruptedResults, result => Assert.Contains(result, input, StringComparison.Ordinal));
         }
     }
 
