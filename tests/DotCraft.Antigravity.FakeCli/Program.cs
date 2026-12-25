@@ -10,6 +10,8 @@ var root = Directory.GetParent(runDir)!.FullName;
 var home = Environment.GetEnvironmentVariable("HOME")!;
 if (args.SequenceEqual(["--version"]))
 {
+    if (File.Exists(Path.Combine(root, "fake-version-fail")))
+        return 1;
     var versionPath = Path.Combine(root, "fake-version.txt");
     Console.WriteLine(File.Exists(versionPath) ? await File.ReadAllTextAsync(versionPath) : "1.5.25");
     return 0;
@@ -38,7 +40,10 @@ bool IsAuthenticated()
 if (args.FirstOrDefault() == "models")
 {
     if (File.Exists(Path.Combine(root, "fake-model-probe-hangs")))
+    {
+        await File.WriteAllTextAsync(Path.Combine(root, "fake-model-probe-entered"), "1");
         await Task.Delay(Timeout.InfiniteTimeSpan);
+    }
     if (File.Exists(Path.Combine(root, "fake-suspended")))
     {
         await Console.Error.WriteLineAsync("403 PERMISSION_DENIED: This service has been disabled in this account for violation of Terms of Service.");
@@ -110,7 +115,10 @@ if (args.Length >= 2 && args[0] == "acp" && args.Contains("--login"))
 
 if (args.SequenceEqual(["usage", "--json"]))
 {
-    if (!IsAuthenticated()) return 1;
+    var delayPath = Path.Combine(root, "fake-usage-delay-ms.txt");
+    if (File.Exists(delayPath) && int.TryParse((await File.ReadAllTextAsync(delayPath)).Trim(), out var delayMs) && delayMs > 0)
+        await Task.Delay(delayMs);
+    if (!IsAuthenticated() || File.Exists(Path.Combine(root, "fake-usage-fail"))) return 1;
     Console.WriteLine("""
         {"status":"SUCCESS","command":{"name":"usage","data":{"groups":[
           {"name":"Gemini Models","buckets":[

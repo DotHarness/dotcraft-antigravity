@@ -77,7 +77,6 @@ internal sealed class AntigravityBackend : IAsyncDisposable
 
     private async Task CheckReadyAsync(AntigravityAccount account, AntigravityRequest request, CancellationToken ct)
     {
-        await account.SyncAccountEpochUnderGateAsync();
         _limits.ThrowIfBlocked();
 
         var identity = ProviderRequestContextScope.Current?.CurrentIdentity;
@@ -137,7 +136,7 @@ internal sealed class AntigravityBackend : IAsyncDisposable
         var token = linked.Token;
 
         AntigravityRun run;
-        await _profile.AccountGate.WaitAsync(token);
+        var accountRead = await account.EnterSyncedReadAsync(token);
         var runGateHeld = false;
         try
         {
@@ -212,7 +211,7 @@ internal sealed class AntigravityBackend : IAsyncDisposable
         finally
         {
             if (runGateHeld) _gate.Release();
-            _profile.AccountGate.Release();
+            accountRead.Dispose();
         }
 
         var completed = false;
@@ -274,14 +273,11 @@ internal sealed class AntigravityBackend : IAsyncDisposable
         lock (_images) _images.Add(stop);
         try
         {
-            await _profile.AccountGate.WaitAsync(stop.Token);
-            try
+            using (await account.EnterSyncedReadAsync(stop.Token))
             {
-                await account.SyncAccountEpochUnderGateAsync();
                 _limits.ThrowIfBlocked();
                 await RequireSignedInAsync(account, stop.Token);
             }
-            finally { _profile.AccountGate.Release(); }
 
             var image = await new AntigravityImageRun(_settings, _root, _profile, _limits, _clock).RunAsync(request, stop.Token);
             _limits.ClearOnSuccess();
@@ -307,7 +303,7 @@ internal sealed class AntigravityBackend : IAsyncDisposable
         if (error is ProviderFailureException { Failure.Kind: ProviderFailureKind.Unauthorized })
         {
             _authCache.Clear();
-            _usage.Clear();
+            _usage.Clear(clearSharedCache: true);
         }
     }
 
@@ -530,12 +526,10 @@ internal sealed class AntigravityBackend : IAsyncDisposable
         if (Interlocked.Exchange(ref _disposed, 1) != 0) return;
         AppDomain.CurrentDomain.ProcessExit -= _processExitHandler;
         await _stopping.CancelAsync();
-        await _profile.AccountGate.WaitAsync();
-        try
+        using (await _profile.EnterAccountWriteAsync())
         {
             await StopRunsAsync(preserveSessions: true);
         }
-        finally { _profile.AccountGate.Release(); }
         _stopping.Dispose();
         _gate.Dispose();
     }

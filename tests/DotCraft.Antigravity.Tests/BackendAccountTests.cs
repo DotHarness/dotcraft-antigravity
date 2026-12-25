@@ -437,6 +437,8 @@ public sealed class BackendAccountTests
             await Task.WhenAll(chatA, chatB);
             Assert.NotNull(await usageA.ReadAsync(default));
             Assert.NotNull(await usageB.ReadAsync(default));
+            Assert.DoesNotContain(workspaceB.Files("started-*.json"),
+                invocation => invocation.GetProperty("args")[0].GetString() == "usage");
 
             var sharedHome = Path.Combine(sharedProfile, "cli-profile");
             Assert.All(workspaceA.Files("started-*.json").Concat(workspaceB.Files("started-*.json")), invocation =>
@@ -487,6 +489,91 @@ public sealed class BackendAccountTests
             if (Directory.Exists(sharedProfile))
                 Directory.Delete(sharedProfile, true);
         }
+    }
+
+    [Fact]
+    public async Task TransientUsageFailuresRecoverQuicklyAndRetainPriorSnapshot()
+    {
+        var clock = new ManualClock();
+        await using var fixture = new BackendFixture(clock: clock);
+        var usage = Assert.IsAssignableFrom<IProviderUsageReader>(fixture.Provider);
+        var failFlag = Path.Combine(fixture.Root, "fake-usage-fail");
+        System.Text.Json.JsonElement[] QuotaCalls() => fixture.Files("started-*.json")
+            .Where(invocation => invocation.GetProperty("args")[0].GetString() == "usage").ToArray();
+
+        await File.WriteAllTextAsync(failFlag, "1");
+        Assert.Null(await usage.ReadAsync(default));
+        Assert.Single(QuotaCalls());
+
+        File.Delete(failFlag);
+        Assert.Null(await usage.ReadAsync(default));
+        Assert.Single(QuotaCalls());
+
+        clock.Advance(TimeSpan.FromSeconds(11));
+        var recovered = Assert.IsType<ProviderUsageSnapshot>(await usage.ReadAsync(default));
+        Assert.Equal(80, recovered.Values["pool.gemini_5h.remaining"]);
+        Assert.Equal(2, QuotaCalls().Length);
+
+        clock.Advance(TimeSpan.FromMinutes(6));
+        await File.WriteAllTextAsync(failFlag, "1");
+        var retained = Assert.IsType<ProviderUsageSnapshot>(await usage.ReadAsync(default));
+        Assert.Equal(80, retained.Values["pool.gemini_5h.remaining"]);
+        Assert.Equal(3, QuotaCalls().Length);
+
+        File.Delete(failFlag);
+        clock.Advance(TimeSpan.FromSeconds(11));
+        var refreshed = Assert.IsType<ProviderUsageSnapshot>(await usage.ReadAsync(default));
+        Assert.Equal(80, refreshed.Values["pool.gemini_5h.remaining"]);
+        Assert.Equal(4, QuotaCalls().Length);
+    }
+
+    [Fact]
+    public async Task UsageQueriesCoalesceAndDoNotBlockBehindModelDiscovery()
+    {
+        await using var fixture = new BackendFixture();
+        var auth = Assert.IsAssignableFrom<IProviderAuthenticator>(fixture.Provider);
+        var catalog = Assert.IsAssignableFrom<IModelCatalogProvider>(fixture.Provider);
+        var usage = Assert.IsAssignableFrom<IProviderUsageReader>(fixture.Provider);
+
+        Assert.True((await auth.GetStatusAsync(default)).IsAuthenticated);
+        await File.WriteAllTextAsync(Path.Combine(fixture.Root, "fake-usage-delay-ms.txt"), "250");
+        await File.WriteAllTextAsync(Path.Combine(fixture.Root, "fake-model-probe-hangs"), "1");
+
+        using var modelCancel = new CancellationTokenSource();
+        var hangingModels = catalog.FetchModelsAsync(fixture.Runtime, modelCancel.Token);
+        var entered = Path.Combine(fixture.Root, "fake-model-probe-entered");
+        var waitDeadline = DateTimeOffset.UtcNow.AddSeconds(10);
+        while (!File.Exists(entered) && DateTimeOffset.UtcNow < waitDeadline)
+            await Task.Delay(25);
+        Assert.True(File.Exists(entered));
+
+        try
+        {
+            var results = await Task.WhenAll(usage.ReadAsync(default), usage.ReadAsync(default));
+            Assert.All(results, snapshot => Assert.NotNull(snapshot));
+            var quotaCalls = fixture.Files("started-*.json")
+                .Where(invocation => invocation.GetProperty("args")[0].GetString() == "usage").ToArray();
+            Assert.Single(quotaCalls);
+        }
+        finally
+        {
+            await modelCancel.CancelAsync();
+            try { await hangingModels; } catch (OperationCanceledException) { }
+        }
+    }
+
+    [Fact]
+    public async Task TransientVersionProbeFailureIsNotPermanentlyCached()
+    {
+        await using var fixture = new BackendFixture();
+        var auth = Assert.IsAssignableFrom<IProviderAuthenticator>(fixture.Provider);
+        var failFlag = Path.Combine(fixture.Root, "fake-version-fail");
+
+        await File.WriteAllTextAsync(failFlag, "1");
+        Assert.False((await auth.GetStatusAsync(default)).IsAuthenticated);
+
+        File.Delete(failFlag);
+        Assert.True((await auth.GetStatusAsync(default)).IsAuthenticated);
     }
 
     private sealed class ManualClock : TimeProvider

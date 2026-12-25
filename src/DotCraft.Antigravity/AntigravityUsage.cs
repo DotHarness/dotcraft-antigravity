@@ -12,44 +12,113 @@ internal sealed class AntigravityUsage(
     TimeProvider? clock = null)
 {
     private static readonly TimeSpan CacheTtl = TimeSpan.FromMinutes(5);
+    private static readonly TimeSpan FailureRetryCooldown = TimeSpan.FromSeconds(10);
+    private static readonly TimeSpan ClockSkewAllowance = TimeSpan.FromMinutes(1);
     private static readonly TimeSpan QueryTimeout = TimeSpan.FromSeconds(25);
     private static readonly Version MinimumCliVersion = new(1, 5, 22);
 
     private readonly TimeProvider _clock = clock ?? TimeProvider.System;
+    private readonly SemaphoreSlim _queryGate = new(1, 1);
+    private readonly object _stateLock = new();
     private CachedUsage _cache = new(null, DateTimeOffset.MinValue);
+    private long _generation;
 
-    public void Clear() => Interlocked.Exchange(ref _cache, new CachedUsage(null, DateTimeOffset.MinValue));
-
-    public async Task<ProviderUsageSnapshot?> ReadAsync(
-        CancellationToken ct,
-        Func<Task> syncAccountUnderGate,
-        Func<CancellationToken, Task<ProviderAuthenticationStatus>> getStatusUnderGate)
+    public void Clear(bool clearSharedCache)
     {
-        await profile.AccountGate.WaitAsync(ct);
+        lock (_stateLock)
+        {
+            _generation++;
+            _cache = new CachedUsage(null, DateTimeOffset.MinValue);
+        }
+
+        if (clearSharedCache)
+            profile.TryDeleteUsageCache();
+    }
+
+    public async Task<ProviderUsageSnapshot?> ReadUnderAccountReadAsync(
+        CancellationToken ct,
+        Func<CancellationToken, Task<ProviderAuthenticationStatus>> getStatusAsync)
+    {
+        var now = _clock.GetUtcNow();
+        lock (_stateLock)
+        {
+            if (now < _cache.RefreshAfter)
+                return WithPassiveStatus(_cache.Snapshot);
+        }
+
+        await _queryGate.WaitAsync(ct);
         try
         {
-            await syncAccountUnderGate();
-            var cache = Volatile.Read(ref _cache);
-            if (_clock.GetUtcNow() >= cache.RefreshAfter)
+            CachedUsage cache;
+            long generation;
+            now = _clock.GetUtcNow();
+            lock (_stateLock)
             {
-                var snapshot = await QueryAsync(getStatusUnderGate, ct);
-                ct.ThrowIfCancellationRequested();
-                var updated = new CachedUsage(snapshot, _clock.GetUtcNow() + CacheTtl);
-                cache = ReferenceEquals(Interlocked.CompareExchange(ref _cache, updated, cache), cache)
-                    ? updated
-                    : Volatile.Read(ref _cache);
+                if (now < _cache.RefreshAfter)
+                    return WithPassiveStatus(_cache.Snapshot);
+                cache = _cache;
+                generation = _generation;
             }
 
-            return WithPassiveStatus(cache.Snapshot);
+            var epoch = profile.CurrentEpoch;
+            if (TryReadSharedCache(now, epoch) is { } shared)
+            {
+                return WithPassiveStatus(Commit(generation, shared));
+            }
+
+            var outcome = await QueryAsync(getStatusAsync, ct);
+            ct.ThrowIfCancellationRequested();
+            now = _clock.GetUtcNow();
+
+            CachedUsage updated;
+            switch (outcome.Kind)
+            {
+                case QueryOutcomeKind.Success:
+                    updated = new CachedUsage(outcome.Snapshot, now + CacheTtl);
+                    if (CommitIfCurrent(generation, updated, out var committed))
+                        TryWriteSharedCache(epoch, outcome.Snapshot!, updated.RefreshAfter);
+                    return WithPassiveStatus(committed);
+
+                case QueryOutcomeKind.DefinitiveUnavailable:
+                    updated = new CachedUsage(null, DateTimeOffset.MinValue);
+                    if (CommitIfCurrent(generation, updated, out var cleared) && outcome.ClearSharedCache)
+                        profile.TryDeleteUsageCache();
+                    return WithPassiveStatus(cleared);
+
+                default:
+                    updated = new CachedUsage(cache.Snapshot, now + FailureRetryCooldown);
+                    return WithPassiveStatus(Commit(generation, updated));
+            }
         }
         finally
         {
-            profile.AccountGate.Release();
+            _queryGate.Release();
         }
     }
 
-    private async Task<ProviderUsageSnapshot?> QueryAsync(
-        Func<CancellationToken, Task<ProviderAuthenticationStatus>> getStatusUnderGate,
+    private ProviderUsageSnapshot? Commit(long generation, CachedUsage updated)
+    {
+        CommitIfCurrent(generation, updated, out var snapshot);
+        return snapshot;
+    }
+
+    private bool CommitIfCurrent(long generation, CachedUsage updated, out ProviderUsageSnapshot? snapshot)
+    {
+        lock (_stateLock)
+        {
+            if (_generation == generation)
+            {
+                _cache = updated;
+                snapshot = updated.Snapshot;
+                return true;
+            }
+            snapshot = _cache.Snapshot;
+            return false;
+        }
+    }
+
+    private async Task<QueryOutcome> QueryAsync(
+        Func<CancellationToken, Task<ProviderAuthenticationStatus>> getStatusAsync,
         CancellationToken ct)
     {
         using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
@@ -58,9 +127,16 @@ internal sealed class AntigravityUsage(
         try
         {
             var executable = await profile.RequireExecutableAsync(token);
-            if (profile.CliVersion is not { } version || version < MinimumCliVersion
-                || !(await getStatusUnderGate(token)).IsAuthenticated)
-                return null;
+            if (profile.CliVersion is not { } version || version < MinimumCliVersion)
+                return QueryOutcome.Definitive(clearSharedCache: false);
+
+            var status = await getStatusAsync(token);
+            if (!status.IsAuthenticated)
+            {
+                return status.FailureCode is AntigravityAccount.LoginRequiredCode or AntigravityLimits.SuspendedCode
+                    ? QueryOutcome.Definitive(clearSharedCache: true)
+                    : QueryOutcome.Transient();
+            }
 
             await profile.PrepareAsync(token);
             await using var directory = new PrivateDirectory(root, "usage-");
@@ -69,20 +145,83 @@ internal sealed class AntigravityUsage(
             process.Input.Close();
             var (exitCode, stdout, _) = await process.ReadToExitAsync(token);
             if (exitCode != 0)
-                return null;
+                return QueryOutcome.Transient();
             using var document = JsonDocument.Parse(stdout);
-            return ParseUsage(document.RootElement, _clock.GetUtcNow());
+            return ParseUsage(document.RootElement, _clock.GetUtcNow()) is { } snapshot
+                ? QueryOutcome.Success(snapshot)
+                : QueryOutcome.Transient();
         }
         catch (OperationCanceledException) when (timeout.IsCancellationRequested && !ct.IsCancellationRequested)
         {
-            return null;
+            return QueryOutcome.Transient();
+        }
+        catch (ProviderAuthenticationException ex) when (ex.Code is "Antigravity.CliNotFound" or AntigravityProfile.UnsupportedCode)
+        {
+            return QueryOutcome.Definitive(clearSharedCache: false);
         }
         catch (Exception ex) when (ex is ProviderAuthenticationException or IOException or UnauthorizedAccessException or JsonException
             || ex is InvalidOperationException && ex.Message.StartsWith("Antigravity.CliNotFound:", StringComparison.Ordinal))
         {
+            return QueryOutcome.Transient();
+        }
+    }
+
+    private CachedUsage? TryReadSharedCache(DateTimeOffset now, string currentEpoch)
+    {
+        var raw = profile.TryReadUsageCache();
+        if (string.IsNullOrWhiteSpace(raw))
+            return null;
+
+        try
+        {
+            var entry = JsonSerializer.Deserialize<SharedUsageCacheEntry>(raw, AntigravityJson.Compact);
+            if (entry is null
+                || !string.Equals(entry.Epoch ?? string.Empty, currentEpoch, StringComparison.Ordinal)
+                || entry.Values is not { Count: > 0 }
+                || now >= entry.RefreshAfter
+                || entry.ObservedAt > now + ClockSkewAllowance
+                || entry.RefreshAfter > now + CacheTtl + ClockSkewAllowance)
+            {
+                return null;
+            }
+
+            var snapshot = new ProviderUsageSnapshot(
+                ObservedAt: entry.ObservedAt,
+                Values: entry.Values,
+                Labels: entry.Labels,
+                Primary: ToRateLimitWindow(entry.Primary),
+                Secondary: ToRateLimitWindow(entry.Secondary),
+                PluginId: "antigravity");
+            return new CachedUsage(snapshot, entry.RefreshAfter);
+        }
+        catch (JsonException)
+        {
             return null;
         }
     }
+
+    private void TryWriteSharedCache(string epoch, ProviderUsageSnapshot snapshot, DateTimeOffset refreshAfter)
+    {
+        var entry = new SharedUsageCacheEntry(
+            Epoch: epoch,
+            ObservedAt: snapshot.ObservedAt,
+            RefreshAfter: refreshAfter,
+            Values: snapshot.Values,
+            Labels: snapshot.Labels,
+            Primary: ToSharedWindow(snapshot.Primary),
+            Secondary: ToSharedWindow(snapshot.Secondary));
+        profile.TryWriteUsageCache(JsonSerializer.Serialize(entry, AntigravityJson.Compact));
+    }
+
+    private static ProviderRateLimitWindow? ToRateLimitWindow(SharedWindow? window) =>
+        window is null || window.WindowSeconds <= 0
+            ? null
+            : new ProviderRateLimitWindow(window.UsedPercent, TimeSpan.FromSeconds(window.WindowSeconds), window.ResetAt);
+
+    private static SharedWindow? ToSharedWindow(ProviderRateLimitWindow? window) =>
+        window is null
+            ? null
+            : new SharedWindow(window.UsedPercent, (long)Math.Round(window.WindowDuration.TotalSeconds), window.ResetAt);
 
     private ProviderUsageSnapshot? WithPassiveStatus(ProviderUsageSnapshot? snapshot)
     {
@@ -199,5 +338,25 @@ internal sealed class AntigravityUsage(
         return key.ToString().TrimEnd('_') is { Length: > 0 } value ? value : "quota";
     }
 
+    private enum QueryOutcomeKind { Success, DefinitiveUnavailable, TransientFailure }
+
+    private readonly record struct QueryOutcome(QueryOutcomeKind Kind, ProviderUsageSnapshot? Snapshot = null, bool ClearSharedCache = false)
+    {
+        public static QueryOutcome Success(ProviderUsageSnapshot snapshot) => new(QueryOutcomeKind.Success, snapshot);
+        public static QueryOutcome Definitive(bool clearSharedCache) => new(QueryOutcomeKind.DefinitiveUnavailable, ClearSharedCache: clearSharedCache);
+        public static QueryOutcome Transient() => new(QueryOutcomeKind.TransientFailure);
+    }
+
     private sealed record CachedUsage(ProviderUsageSnapshot? Snapshot, DateTimeOffset RefreshAfter);
+
+    private sealed record SharedWindow(int UsedPercent, long WindowSeconds, DateTimeOffset ResetAt);
+
+    private sealed record SharedUsageCacheEntry(
+        string? Epoch,
+        DateTimeOffset ObservedAt,
+        DateTimeOffset RefreshAfter,
+        IReadOnlyDictionary<string, double>? Values,
+        IReadOnlyDictionary<string, string>? Labels,
+        SharedWindow? Primary,
+        SharedWindow? Secondary);
 }

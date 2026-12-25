@@ -22,8 +22,12 @@ internal sealed class AntigravityProfile
     private readonly string _accountLockPath;
     private readonly string _settingsLockPath;
     private readonly string _epochPath;
+    private readonly string _usageCachePath;
+    private readonly AsyncReaderWriterGate _accountGate = new();
+    private readonly SemaphoreSlim _versionGate = new(1, 1);
     private const string AppDataDirectory = "antigravity-cli";
     private (string Path, long Bytes, DateTime Modified)? _versionFingerprint;
+    private Version? _cliVersion;
     private string _observedEpoch;
 
     public AntigravityProfile(AntigravitySettings settings, string profileRoot, string workRoot)
@@ -35,13 +39,17 @@ internal sealed class AntigravityProfile
         _accountLockPath = Path.Combine(profileRoot, "account.lock");
         _settingsLockPath = Path.Combine(profileRoot, "settings.lock");
         _epochPath = Path.Combine(profileRoot, "account-epoch");
+        _usageCachePath = Path.Combine(profileRoot, "usage-cache.json");
         _observedEpoch = ReadEpoch(_epochPath, fallback: string.Empty);
     }
 
     private string GeminiDirectory => Path.Combine(_home, ".gemini");
     public string CliDirectory => Path.Combine(GeminiDirectory, AppDataDirectory);
-    public SemaphoreSlim AccountGate { get; } = new(1, 1);
-    public Version? CliVersion { get; private set; }
+    public Version? CliVersion => Volatile.Read(ref _cliVersion);
+    public string CurrentEpoch => Volatile.Read(ref _observedEpoch);
+
+    public Task<IDisposable> EnterAccountReadAsync(CancellationToken ct = default) => _accountGate.EnterReadAsync(ct);
+    public Task<IDisposable> EnterAccountWriteAsync(CancellationToken ct = default) => _accountGate.EnterWriteAsync(ct);
 
     public string[] AcpArguments(params string[] args) =>
         ["acp", "--gemini-dir", GeminiDirectory, "--app-data-dir", AppDataDirectory, .. args];
@@ -51,32 +59,45 @@ internal sealed class AntigravityProfile
         var (executable, found) = AntigravityEnvironment.ResolveExecutable(_settings.ExecutablePath);
         if (!found)
         {
-            _versionFingerprint = null;
-            CliVersion = null;
+            await _versionGate.WaitAsync(ct);
+            try
+            {
+                _versionFingerprint = null;
+                Volatile.Write(ref _cliVersion, null);
+            }
+            finally { _versionGate.Release(); }
             throw new ProviderAuthenticationException("Antigravity.CliNotFound", AntigravityAccount.InstallHint);
         }
 
         var info = new FileInfo(executable);
         var fingerprint = (info.FullName, info.Length, info.LastWriteTimeUtc);
-        if (_versionFingerprint != fingerprint)
+        await _versionGate.WaitAsync(ct);
+        try
         {
-            _versionFingerprint = null;
-            CliVersion = null;
-            await using var directory = new PrivateDirectory(_workRoot, "account-version-");
-            await using var process = new AntigravityProcess(
-                info.FullName, directory.EnsureSubdirectory("work"), ["--version"], BuildEnvironment());
-            var (exitCode, stdout, _) = await process.ReadToExitAsync(ct);
-            if (exitCode == 0 && Version.TryParse(stdout.Trim(), out var version)
-                && version >= MinimumCliVersion && version.Major == MinimumCliVersion.Major)
+            if (_versionFingerprint != fingerprint)
             {
-                CliVersion = version;
+                _versionFingerprint = null;
+                Volatile.Write(ref _cliVersion, null);
+                await using var directory = new PrivateDirectory(_workRoot, "account-version-");
+                await using var process = new AntigravityProcess(
+                    info.FullName, directory.EnsureSubdirectory("work"), ["--version"], BuildEnvironment());
+                var (exitCode, stdout, _) = await process.ReadToExitAsync(ct);
+                if (exitCode != 0 || !Version.TryParse(stdout.Trim(), out var version))
+                    throw new IOException($"Could not determine Antigravity CLI version (exit code {exitCode}).");
+
+                if (version >= MinimumCliVersion && version.Major == MinimumCliVersion.Major)
+                    Volatile.Write(ref _cliVersion, version);
+
+                _versionFingerprint = fingerprint;
             }
 
-            _versionFingerprint = fingerprint;
+            if (CliVersion is null)
+                throw new ProviderAuthenticationException(UnsupportedCode, UnsupportedHint);
         }
-
-        if (CliVersion is null)
-            throw new ProviderAuthenticationException(UnsupportedCode, UnsupportedHint);
+        finally
+        {
+            _versionGate.Release();
+        }
 
         return info.FullName;
     }
@@ -84,13 +105,20 @@ internal sealed class AntigravityProfile
     public Task<IAsyncDisposable> AcquireAccountLockAsync(CancellationToken ct) =>
         AcquireFileLockAsync(_accountLockPath, AccountLockTimeout, ct);
 
+    public bool HasAccountEpochChanged()
+    {
+        var observed = CurrentEpoch;
+        return !string.Equals(ReadEpoch(_epochPath, observed), observed, StringComparison.Ordinal);
+    }
+
     public bool ConsumeAccountEpochChange()
     {
-        var current = ReadEpoch(_epochPath, _observedEpoch);
-        if (string.Equals(current, _observedEpoch, StringComparison.Ordinal))
+        var observed = CurrentEpoch;
+        var current = ReadEpoch(_epochPath, observed);
+        if (string.Equals(current, observed, StringComparison.Ordinal))
             return false;
 
-        _observedEpoch = current;
+        Volatile.Write(ref _observedEpoch, current);
         return true;
     }
 
@@ -106,11 +134,66 @@ internal sealed class AntigravityProfile
         {
             File.WriteAllText(temporary, next);
             File.Move(temporary, _epochPath, overwrite: true);
-            _observedEpoch = next;
+            Volatile.Write(ref _observedEpoch, next);
         }
         finally
         {
             File.Delete(temporary);
+        }
+    }
+
+    public string? TryReadUsageCache()
+    {
+        try
+        {
+            var info = new FileInfo(_usageCachePath);
+            if (!info.Exists || IsPathLink(info) || IsPathLink(new DirectoryInfo(_profileRoot)))
+                return null;
+
+            using var stream = new FileStream(_usageCachePath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+            using var reader = new StreamReader(stream);
+            return reader.ReadToEnd();
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            return null;
+        }
+    }
+
+    public void TryWriteUsageCache(string json)
+    {
+        try
+        {
+            EnsurePrivateDirectory(_profileRoot);
+            if (IsPathLink(new FileInfo(_usageCachePath)))
+                return;
+
+            var temporary = _usageCachePath + "." + Guid.NewGuid().ToString("N") + ".tmp";
+            try
+            {
+                File.WriteAllText(temporary, json);
+                File.Move(temporary, _usageCachePath, overwrite: true);
+            }
+            finally
+            {
+                File.Delete(temporary);
+            }
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+        }
+    }
+
+    public void TryDeleteUsageCache()
+    {
+        try
+        {
+            var info = new FileInfo(_usageCachePath);
+            if (info.Exists && !IsPathLink(info))
+                File.Delete(_usageCachePath);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
         }
     }
 
