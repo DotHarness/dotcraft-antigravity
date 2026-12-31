@@ -8,6 +8,9 @@ namespace DotCraft.Antigravity;
 
 internal sealed class AntigravityResumeUnavailableException(string message) : IOException(message);
 
+internal sealed class AntigravityMissingModelSelectorException()
+    : IOException("Antigravity.AcpModelConfig: The CLI did not publish a model selector.");
+
 internal sealed class AntigravityAcpSession(AcpV1Client client)
 {
     private static readonly string ClientVersion =
@@ -95,7 +98,7 @@ internal sealed class AntigravityAcpSession(AcpV1Client client)
     {
         var model = Option("model");
         if (model is null)
-            throw new InvalidDataException("Antigravity.AcpModelConfig: The CLI did not publish a model selector.");
+            throw new AntigravityMissingModelSelectorException();
         await SetOptionAsync(model, SelectModelValue(model, request.ModelId, request.Effort), ct);
 
         if (request.Effort is { } effort && Option("thought_level") is { } thought)

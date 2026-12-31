@@ -139,6 +139,19 @@ internal sealed partial class AntigravityAccount(
     internal Task<ProviderAuthenticationStatus> GetStatusUnderGateAsync(CancellationToken ct, bool forceRefresh = false) =>
         _authCache.GetOrProbeAsync(forceRefresh, _clock, ProbeStatusAsync, ct);
 
+    internal Task<ProviderAuthenticationStatus> GetSamplingStatusUnderGateAsync(CancellationToken ct) =>
+        _authCache.GetOrProbeAsync(false, _clock, ProbeSamplingStatusAsync, ct);
+
+    private async Task<ProviderAuthenticationStatus> ProbeSamplingStatusAsync(CancellationToken ct)
+    {
+        var status = await ProbeStatusAsync(ct);
+        if (status.FailureCode is not (ProbeFailedCode or ProbeTimeoutCode))
+            return status;
+
+        await Task.Delay(TimeSpan.FromMilliseconds(250), ct);
+        return await ProbeStatusAsync(ct);
+    }
+
     private async Task<ProviderAuthenticationStatus> ProbeStatusAsync(CancellationToken ct)
     {
         using var timeout = Budget(ct, TimeSpan.FromSeconds(15));

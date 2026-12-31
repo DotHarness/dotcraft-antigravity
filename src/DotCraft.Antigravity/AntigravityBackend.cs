@@ -100,7 +100,7 @@ internal sealed class AntigravityBackend : IAsyncDisposable
 
     private async Task RequireSignedInAsync(AntigravityAccount account, CancellationToken ct)
     {
-        var status = await account.GetStatusUnderGateAsync(ct);
+        var status = await account.GetSamplingStatusUnderGateAsync(ct);
         if (!status.IsAuthenticated)
         {
             var code = status.FailureCode;
@@ -163,50 +163,15 @@ internal sealed class AntigravityBackend : IAsyncDisposable
                 prior = null;
             }
 
-            var resumed = false;
-            if (prior is { AwaitingTools: true } && prior.Identity?.TurnId != identity?.TurnId
-                && !await StopOrRetireAsync(key, prior))
-                prior = null;
-            if (prior is not null)
+            try
             {
-                AntigravityRun.ResumeOutcome outcome;
-                try
-                {
-                    outcome = await prior.TryResumeAsync(request, identity, token);
-                }
-                catch (UnsupportedAttachmentException)
-                {
-                    prior.Release(_clock.GetUtcNow());
-                    throw;
-                }
-                catch (Exception ex)
-                {
-                    InvalidateAuthenticationIfNeeded(ex);
-                    if (token.IsCancellationRequested && identity?.RequestKind == ProviderRequestKind.Turn)
-                        await StopOrRetireAsync(key, prior);
-                    else
-                    {
-                        _runs.Remove(key);
-                        await RetireAsync(key, prior, prior.GetFailureCheckpoint(ex));
-                    }
-                    throw;
-                }
-
-                if (outcome == AntigravityRun.ResumeOutcome.Resumed)
-                {
-                    resumed = true;
-                }
-                else
-                {
-                    _runs.Remove(key);
-                    await RetireAsync(key, prior);
-                }
+                run = await ResumeOrStartAsync(key, prior, request, identity, token);
             }
-
-            if (resumed)
-                run = prior!;
-            else
+            catch (AntigravityMissingModelSelectorException)
+            {
+                token.ThrowIfCancellationRequested();
                 run = await StartAsync(key, request, identity, token);
+            }
         }
         finally
         {
@@ -305,6 +270,49 @@ internal sealed class AntigravityBackend : IAsyncDisposable
             _authCache.Clear();
             _usage.Clear(clearSharedCache: true);
         }
+    }
+
+    private async Task<AntigravityRun> ResumeOrStartAsync(
+        string key,
+        AntigravityRun? prior,
+        AntigravityRequest request,
+        ProviderConversationIdentity? identity,
+        CancellationToken ct)
+    {
+        if (prior is { AwaitingTools: true } && prior.Identity?.TurnId != identity?.TurnId
+            && !await StopOrRetireAsync(key, prior))
+            prior = null;
+
+        if (prior is not null)
+        {
+            try
+            {
+                if (await prior.TryResumeAsync(request, identity, ct) == AntigravityRun.ResumeOutcome.Resumed)
+                    return prior;
+            }
+            catch (UnsupportedAttachmentException)
+            {
+                prior.Release(_clock.GetUtcNow());
+                throw;
+            }
+            catch (Exception ex)
+            {
+                InvalidateAuthenticationIfNeeded(ex);
+                if (ct.IsCancellationRequested && identity?.RequestKind == ProviderRequestKind.Turn)
+                    await StopOrRetireAsync(key, prior);
+                else
+                {
+                    _runs.Remove(key);
+                    await RetireAsync(key, prior, prior.GetFailureCheckpoint(ex));
+                }
+                throw;
+            }
+
+            _runs.Remove(key);
+            await RetireAsync(key, prior);
+        }
+
+        return await StartAsync(key, request, identity, ct);
     }
 
     private async Task<AntigravityRun> StartAsync(

@@ -55,8 +55,11 @@ if (args.FirstOrDefault() == "models")
         return 1;
     }
 
-    if (File.Exists(Path.Combine(root, "fake-models-unavailable")))
+    var unavailable = Path.Combine(root, "fake-models-unavailable");
+    if (File.Exists(unavailable))
     {
+        if (File.ReadAllText(unavailable) == "once")
+            File.Delete(unavailable);
         await Console.Error.WriteLineAsync("Model listing is temporarily unavailable.");
         return 2;
     }

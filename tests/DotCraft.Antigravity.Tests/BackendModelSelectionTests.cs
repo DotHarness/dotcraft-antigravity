@@ -8,6 +8,71 @@ namespace DotCraft.Antigravity.Tests;
 public sealed class BackendModelSelectionTests
 {
     [Fact]
+    public async Task MissingSelectorReopensOnceBeforePromptAndToolContinuation()
+    {
+        await using var fixture = new BackendFixture();
+        using var scope = BackendFixture.Conversation();
+        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        await File.WriteAllTextAsync(Path.Combine(fixture.Root, "fake-missing-selector"), "once", deadline.Token);
+        var options = BackendSamplingTests.Options();
+        var history = new List<ChatMessage> { new(ChatRole.User, "parallel") };
+
+        var first = await SampleAsync(fixture, fixture.Runtime.Model, "Medium", history, options, deadline.Token);
+        AddToolResults(history, first);
+        var final = await SampleAsync(fixture, fixture.Runtime.Model, "Medium", history, options, deadline.Token);
+
+        Assert.Equal("A-result|B-result", final.Text);
+        Assert.Equal(2, fixture.Files("session-*.json").Length);
+        AssertSelection(Assert.Single(fixture.Files("prompt-*.json")), fixture.Runtime.Model, "medium");
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task MissingSelectorPreservesLiveOrSavedConversation(bool saved)
+    {
+        await using var fixture = new BackendFixture();
+        using var scope = BackendFixture.Conversation();
+        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        var missing = Path.Combine(fixture.Root, "fake-missing-selector");
+        if (!saved)
+            await File.WriteAllTextAsync(missing, "after-selection", deadline.Token);
+        var history = new List<ChatMessage> { new(ChatRole.User, "first question") };
+        var first = await SampleAsync(fixture, fixture.Runtime.Model, "Medium", history, null, deadline.Token);
+        history.AddRange(first.Messages);
+        history.Add(new(ChatRole.User, "next question"));
+        if (saved)
+        {
+            await fixture.Backend.RetireIdleNowAsync();
+            await File.WriteAllTextAsync(missing, "once", deadline.Token);
+        }
+
+        using var nextScope = BackendFixture.Conversation(turn: "next");
+        var next = await SampleAsync(fixture, fixture.Runtime.Model, "High", history, null, deadline.Token);
+
+        Assert.Equal(first.ResponseId, next.ResponseId);
+        var resumes = fixture.Files("session-*.json").Count(s => s.GetProperty("resume").GetString() == first.ResponseId);
+        Assert.Equal(saved ? 2 : 1, resumes);
+        var prompts = fixture.Files("prompt-*.json");
+        Assert.Equal(2, prompts.Length);
+        AssertSelection(Assert.Single(prompts, p => PromptText(p) == "next question"), fixture.Runtime.Model, "high");
+    }
+
+    [Fact]
+    public async Task PersistentMissingSelectorStopsAfterTwoOpensWithoutSendingPrompt()
+    {
+        await using var fixture = new BackendFixture();
+        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        await File.WriteAllTextAsync(Path.Combine(fixture.Root, "fake-missing-selector"), "always", deadline.Token);
+
+        await Assert.ThrowsAsync<AntigravityMissingModelSelectorException>(() =>
+            SampleAsync(fixture, fixture.Runtime.Model, "High", [new(ChatRole.User, "hello")], null, deadline.Token));
+
+        Assert.Equal(2, fixture.Files("session-*.json").Length);
+        Assert.Empty(fixture.Files("prompt-*.json"));
+    }
+
+    [Fact]
     public async Task CatalogRefreshWhileWaitingForToolsKeepsSessionAndPreservesExplicitEffort()
     {
         await using var fixture = new BackendFixture();

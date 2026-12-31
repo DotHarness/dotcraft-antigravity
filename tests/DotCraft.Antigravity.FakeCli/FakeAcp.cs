@@ -89,7 +89,7 @@ internal sealed partial class FakeAcp(string[] args, string root, string cwd, Fu
                         }
                         else
                             _effort = input["value"]!.ToString();
-                        Reply(id, new { configOptions = ConfigOptions() });
+                        Reply(id, new { configOptions = ConfigOptions(afterSelection: true) });
                         break;
                     case "session/prompt":
                         PromptInput(id!, input!);
@@ -180,8 +180,20 @@ internal sealed partial class FakeAcp(string[] args, string root, string cwd, Fu
         await reply.Task.WaitAsync(prompt.Stop.Token);
     }
 
-    private object[] ConfigOptions()
+    private object[] ConfigOptions(bool afterSelection = false)
     {
+        var missing = Path.Combine(root, "fake-missing-selector");
+        if (File.Exists(missing))
+        {
+            var mode = File.ReadAllText(missing);
+            if (mode == "always") return [];
+            if (mode == (afterSelection ? "after-selection" : "once"))
+            {
+                File.Delete(missing);
+                return [];
+            }
+        }
+
         string[] gemini = _modelVariants
             ? ["gemini-4-neon-medium", "gemini-4-neon-high"]
             : ["gemini-4-neon", "gemini-3.8-flash"];

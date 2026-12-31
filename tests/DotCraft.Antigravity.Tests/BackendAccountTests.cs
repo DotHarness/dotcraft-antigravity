@@ -86,6 +86,32 @@ public sealed class BackendAccountTests
         Assert.Empty(fixture.Files("logout-*.json"));
     }
 
+    private static int ModelProbeCount(BackendFixture fixture) =>
+        fixture.Files("started-*.json").Count(call => call.GetProperty("args")[0].GetString() == "models");
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task SamplingRetriesATransientModelProbeAndCachesSuccess(bool generateImage)
+    {
+        await using var fixture = new BackendFixture();
+        await File.WriteAllTextAsync(Path.Combine(fixture.Root, "fake-models-unavailable"), "once");
+
+        if (generateImage)
+        {
+            var images = Assert.IsAssignableFrom<IProviderImageGeneration>(fixture.Provider.GetService(typeof(IProviderImageGeneration)));
+            await images.GenerateImageAsync(fixture.Runtime, new ProviderImageRequest("", "a red boat", false, [], null), default);
+        }
+        else
+        {
+            await fixture.Client.GetResponseAsync([new(ChatRole.User, "hello")]);
+        }
+
+        var auth = Assert.IsAssignableFrom<IProviderAuthenticator>(fixture.Provider);
+        Assert.True((await auth.GetStatusAsync(default)).IsAuthenticated);
+        Assert.Equal(2, ModelProbeCount(fixture));
+    }
+
     [Fact]
     public async Task SignedOutCliCannotListModelsOrStartInference()
     {
@@ -94,11 +120,13 @@ public sealed class BackendAccountTests
         var catalog = Assert.IsAssignableFrom<IModelCatalogProvider>(fixture.Provider);
 
         var result = await catalog.FetchModelsAsync(fixture.Runtime, default);
+        Assert.Equal(1, ModelProbeCount(fixture));
         var ex = await Assert.ThrowsAsync<ProviderFailureException>(() => fixture.Client.GetResponseAsync([new(ChatRole.User, "hello")]));
 
         Assert.False(result.Success);
         Assert.Equal(ModelCatalogErrorCode.Unauthorized, result.ErrorCode);
         Assert.Equal("Antigravity.LoginRequired", ex.Failure.ProviderErrorCode);
+        Assert.Equal(2, ModelProbeCount(fixture));
         Assert.Empty(fixture.ChatPids);
     }
 
@@ -125,10 +153,13 @@ public sealed class BackendAccountTests
 
         var unavailable = Path.Combine(fixture.Root, "fake-models-unavailable");
         await File.WriteAllTextAsync(unavailable, "");
+        var beforeRefresh = ModelProbeCount(fixture);
         var refresh = await catalog.FetchModelsAsync(fixture.Runtime, default);
         Assert.Equal(ModelCatalogErrorCode.Unknown, refresh.ErrorCode);
+        Assert.Equal(beforeRefresh + 1, ModelProbeCount(fixture));
 
         var failure = await Assert.ThrowsAsync<ProviderFailureException>(() => fixture.Client.GetResponseAsync(liveHistory));
+        Assert.Equal(beforeRefresh + 3, ModelProbeCount(fixture));
         Assert.Equal("Antigravity.AuthProbeFailed", failure.Failure.ProviderErrorCode);
         Assert.NotEqual(ProviderFailureKind.Unauthorized, failure.Failure.Kind);
 
